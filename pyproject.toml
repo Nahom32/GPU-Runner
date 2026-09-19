@@ -1,0 +1,31 @@
+[build-system]
+requires = ["poetry-core>=1.8.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry]
+name = "gpu-run"
+version = "0.1.0"
+description = "Single-host, per-user job supervisor for long-running machine-learning workloads on a private NVIDIA GPU server"
+authors = ["GPU-Runner contributors"]
+license = "MIT"
+readme = "README.md"
+packages = [{ include = "gpu_run", from = "src" }]
+
+[tool.poetry.dependencies]
+python = ">=3.11,<3.14"
+typer = ">=0.12,<0.16"
+pydantic = ">=2.7,<3.0"
+httpx = ">=0.27,<0.29"
+psutil = ">=5.9,<7.0"
+nvidia-ml-py = ">=12.535,<13.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0,<9.0"
+pytest-timeout = ">=2.3,<3.0"
+
+[tool.poetry.scripts]
+gpu-run = "gpu_run.cli:app"
+gpu-run-supervisor = "gpu_run.supervisor:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
