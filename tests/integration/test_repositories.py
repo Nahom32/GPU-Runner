@@ -1,0 +1,112 @@
+import sqlite3
+
+import pytest
+
+from gpu_run.storage import database, migrations
+from gpu_run.storage.repositories import DuplicateEvent, Repository
+
+NOW = "2026-01-01T00:00:00+00:00"
+
+
+def _job(job_id="job-1", state="SUBMITTED", **overrides):
+    record = {
+        "id": job_id,
+        "name": "test job",
+        "argv": ["/bin/true"],
+        "uses_shell": False,
+        "state": state,
+        "cwd": None,
+        "env_redacted": {"PATH": "/usr/bin"},
+        "stdout_path": "/tmp/out.log",
+        "stderr_path": "/tmp/err.log",
+    }
+    record.update(overrides)
+    return record
+
+
+def test_create_job_roundtrips(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        stored = repo.get_job(job_id)
+    assert stored["id"] == job_id
+    assert stored["name"] == "test job"
+    assert stored["argv"] == ["/bin/true"]
+    assert stored["uses_shell"] is False
+    assert stored["state"] == "SUBMITTED"
+    assert stored["cwd"] is None
+    assert stored["env_redacted"] == {"PATH": "/usr/bin"}
+
+
+def test_get_job_missing_returns_none(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        assert repo.get_job("nope") is None
+
+
+def test_transition_records_and_updates_state(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job(state="SUBMITTED"))
+        repo.transition(job_id, "STARTING", reason={"msg": "spawned"}, occurred_at=NOW)
+        repo.transition(job_id, "RUNNING", reason={"msg": "heartbeat"}, occurred_at=NOW)
+        assert repo.get_job(job_id)["state"] == "RUNNING"
+        trans = repo.transitions(job_id)
+        assert [t["to_state"] for t in trans] == ["STARTING", "RUNNING"]
+        assert trans[0]["from_state"] == "SUBMITTED"
+        assert trans[0]["reason"] == {"msg": "spawned"}
+        assert trans[1]["from_state"] == "STARTING"
+
+
+def test_unknown_job_transition_violates_foreign_key(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        with pytest.raises(sqlite3.IntegrityError):
+            repo.transition("missing-job", "RUNNING", reason={}, occurred_at=NOW)
+
+
+def test_rollback_on_constraint_violation(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        with pytest.raises(sqlite3.IntegrityError):
+            repo.transition("missing-job", "RUNNING", reason={}, occurred_at=NOW)
+        assert repo.get_job(job_id)["state"] == "SUBMITTED"
+        assert repo.transitions("missing-job") == []
+        repo.transition(job_id, "RUNNING", reason={}, occurred_at=NOW)
+        assert repo.get_job(job_id)["state"] == "RUNNING"
+
+
+def test_event_dedupe_raises_on_duplicate(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        repo.insert_event(job_id, "JOB_STARTED", dedupe_key="k", occurred_at=NOW)
+        with pytest.raises(DuplicateEvent):
+            repo.insert_event(job_id, "JOB_STARTED", dedupe_key="k", occurred_at=NOW)
+        assert repo.events(job_id) == ["JOB_STARTED"]
+
+
+def test_event_dedupe_is_db_level(tmp_path):
+    pair = ("JOB_STARTED", "k")
+    with database.connect(tmp_path / "repo.db") as conn:
+        migrations.apply(conn)
+        conn.execute(
+            "INSERT INTO events (event_type, occurred_at, payload_json, dedupe_key) "
+            "VALUES (?, ?, ?, ?)",
+            (pair[0], NOW, "{}", pair[1]),
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        with database.connect(tmp_path / "repo.db") as conn:
+            conn.execute(
+                "INSERT INTO events (event_type, occurred_at, payload_json, dedupe_key) "
+                "VALUES (?, ?, ?, ?)",
+                (pair[0], NOW, "{}", pair[1]),
+            )
+
+
+def test_outbox_insert(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        event_id = repo.insert_event(job_id, "JOB_SUCCEEDED", dedupe_key="k2", occurred_at=NOW)
+        delivery_id = repo.insert_delivery(
+            event_id, provider="telegram", state="PENDING", occurred_at=None
+        )
+        deliveries = repo.deliveries(event_id)
+        assert [d["id"] for d in deliveries] == [delivery_id]
+        assert deliveries[0]["provider"] == "telegram"
+        assert deliveries[0]["state"] == "PENDING"
