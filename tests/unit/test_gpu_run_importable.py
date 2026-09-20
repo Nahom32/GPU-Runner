@@ -12,6 +12,7 @@ def test_all_top_level_modules_import():
         "protocol",
         "supervisor",
         "processes",
+        "wrapper",
         "lifecycle",
         "recovery",
     ):

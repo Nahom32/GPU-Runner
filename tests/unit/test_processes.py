@@ -1,0 +1,199 @@
+"""Unit tests for the process model (spawn, groups, signal escalation).
+
+These use real short-lived children via ``sys.executable``; they are "unit"
+because they exercise only :mod:`gpu_run.processes`, not the supervisor.
+"""
+
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+import psutil
+import pytest
+
+from gpu_run.processes import (
+    RunningProcess,
+    spawn_job,
+    stop_job_process,
+)
+
+PYTHON = sys.executable
+
+
+def _spawn(tmp_path, code, argv=(), **kwargs):
+    return spawn_job(
+        [PYTHON, "-c", code, *argv],
+        stdout_path=tmp_path / "stdout.log",
+        stderr_path=tmp_path / "stderr.log",
+        **kwargs,
+    )
+
+
+def _wait_done(rp, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            pid, _ = os.waitpid(rp.pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == rp.pid:
+            return
+        time.sleep(0.02)
+    raise TimeoutError(f"process {rp.pid} did not exit within {timeout}s")
+
+
+def test_spawn_returns_running_process_handle(tmp_path):
+    rp = _spawn(tmp_path, "import time; time.sleep(0.5)")
+    try:
+        assert isinstance(rp, RunningProcess)
+        assert isinstance(rp.pid, int) and rp.pid > 0
+        assert rp.stdout_path == tmp_path / "stdout.log"
+        assert rp.stderr_path == tmp_path / "stderr.log"
+        assert rp.uses_shell is False
+    finally:
+        stop_job_process(rp.pid, grace_seconds=1.0)
+
+
+def test_spawn_runs_argv_without_shell(tmp_path):
+    marker = tmp_path / "pwned.txt"
+    token = f"; touch {marker}"
+    code = "import sys; print(sys.argv[1])"
+    rp = _spawn(tmp_path, code, argv=[token])
+
+    _wait_done(rp)
+    assert not marker.exists()
+    assert token in (tmp_path / "stdout.log").read_text()
+
+
+def test_spawn_uses_explicit_argument_vector(tmp_path):
+    code = "import sys; print(repr(sys.argv[1:]))"
+    argv = ["--epochs", "10", "</dev/null", "*"]
+    rp = _spawn(tmp_path, code, argv=argv)
+
+    _wait_done(rp)
+    out = (tmp_path / "stdout.log").read_text()
+    for token in argv:
+        assert repr(token) in out
+
+
+def test_spawn_separates_stdout_and_stderr(tmp_path):
+    code = (
+        "import sys\n"
+        "print('out-line-1')\n"
+        "print('out-line-2')\n"
+        "print('err-line-1', file=sys.stderr)\n"
+    )
+    rp = _spawn(tmp_path, code)
+
+    _wait_done(rp)
+    out = (tmp_path / "stdout.log").read_text()
+    err = (tmp_path / "stderr.log").read_text()
+    assert "out-line-1" in out and "out-line-2" in out
+    assert "err-line-1" in err
+    assert "out-line-1" not in err
+    assert "err-line-1" not in out
+
+
+def test_spawn_assigns_new_process_group(tmp_path):
+    code = "import os; print(os.getpgrp())"
+    rp = _spawn(tmp_path, code)
+
+    _wait_done(rp)
+    printed_group = int((tmp_path / "stdout.log").read_text().strip())
+    assert printed_group == rp.pid
+
+
+def test_spawn_shell_mode_allowed_explicitly(tmp_path):
+    marker = tmp_path / "shell-made.txt"
+    cmd = f"touch {marker}"
+    rp = spawn_job(
+        [cmd],
+        stdout_path=tmp_path / "stdout.log",
+        stderr_path=tmp_path / "stderr.log",
+        uses_shell=True,
+    )
+    assert rp.uses_shell is True
+
+    _wait_done(rp)
+    assert marker.exists()
+
+
+def test_spawn_sets_reconciliation_identity(tmp_path):
+    code = "import time; time.sleep(0.3)"
+    rp = _spawn(tmp_path, code)
+    try:
+        assert rp.process_started_at
+        assert rp.boot_id
+    finally:
+        stop_job_process(rp.pid, grace_seconds=1.0)
+
+
+def test_stop_sends_sigterm_then_sigkill_after_grace(tmp_path):
+    marker = tmp_path / "got-term.txt"
+    code = (
+        "import signal, sys, time\n"
+        f"_h = lambda *_: (open({str(marker)!r}, 'w').close(), sys.exit(0))\n"
+        "signal.signal(signal.SIGTERM, _h)\n"
+        "time.sleep(30)\n"
+    )
+    rp = _spawn(tmp_path, code)
+    time.sleep(0.2)  # give the child time to install its handler
+
+    stopped = stop_job_process(rp.pid, grace_seconds=2.0)
+    assert stopped is True
+    assert marker.exists()
+
+
+def test_stop_escalates_to_sigkill_when_sigterm_ignored(tmp_path):
+    code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+    rp = _spawn(tmp_path, code)
+    time.sleep(0.2)
+
+    start = time.monotonic()
+    stopped = stop_job_process(rp.pid, grace_seconds=0.5)
+    elapsed = time.monotonic() - start
+
+    assert stopped is True
+    assert elapsed >= 0.5
+
+
+def test_stop_on_missing_group_returns_true(tmp_path):
+    code = "pass"
+    rp = _spawn(tmp_path, code)
+    _wait_done(rp)
+    assert stop_job_process(rp.pid, grace_seconds=0.1) is True
+
+
+def test_stop_kills_descendant_processes(tmp_path):
+    grandchild_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+    )
+    code = (
+        "import subprocess, sys, time\n"
+        "import signal\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"_gc = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+        "print(_gc.pid, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    rp = _spawn(tmp_path, code)
+    deadline = time.monotonic() + 5.0
+    grandchild_pid = None
+    while time.monotonic() < deadline:
+        text = Path(rp.stdout_path).read_text()
+        if text.strip():
+            grandchild_pid = int(text.strip())
+            break
+        time.sleep(0.05)
+    assert grandchild_pid is not None
+    assert psutil.pid_exists(grandchild_pid)
+
+    stopped = stop_job_process(rp.pid, grace_seconds=0.5)
+    assert stopped is True
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and psutil.pid_exists(grandchild_pid):
+        time.sleep(0.05)
+    assert not psutil.pid_exists(grandchild_pid)
