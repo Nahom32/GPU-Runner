@@ -26,6 +26,7 @@ pytest-timeout = ">=2.3,<3.0"
 [tool.poetry.scripts]
 gpu-run = "gpu_run.cli:app"
 gpu-run-supervisor = "gpu_run.supervisor:main"
+gpu-run-wrapper = "gpu_run.wrapper:wrapper_main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

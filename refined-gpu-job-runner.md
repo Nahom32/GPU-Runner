@@ -21,18 +21,19 @@ This project is intentionally a **single-server job supervisor**, not a cluster 
 
 The first release makes the following decisions explicit:
 
-| Area | Decision |
-| --- | --- |
-| Deployment | One Linux host, one OS user, one local supervisor process |
-| Control path | CLI communicates with the supervisor through a Unix-domain socket |
-| Process model | Each job runs in its own process group |
-| Storage | SQLite in WAL mode, written only by the supervisor |
-| Logs | Append-only files with size-based rotation |
-| GPU support | NVIDIA GPUs through NVML; CPU-only jobs remain valid |
-| Notifications | Telegram first; SMTP email second |
-| Configuration | TOML file plus environment variables for secrets |
-| Remote access | SSH for commands; outbound HTTPS/SMTP for notifications |
-| Platform | Linux with Python 3.11 or newer |
+| Area              | Decision                                                          |
+| ----------------- | ----------------------------------------------------------------- |
+| Runtime topology  | One host, one OS user, one local supervisor process               |
+| Control path      | CLI communicates with the supervisor through a Unix-domain socket |
+| Process model     | Each job runs in its own process group                            |
+| Storage           | SQLite in WAL mode, written only by the supervisor                |
+| Logs              | Append-only files with size-based rotation                        |
+| GPU support       | NVIDIA GPUs through NVML; CPU-only jobs remain valid              |
+| Notifications     | Telegram first; SMTP email second                                 |
+| Configuration     | TOML file plus environment variables for secrets                  |
+| Remote access     | SSH for commands; outbound HTTPS/SMTP for notifications           |
+| Distribution      | Signed APT repository and versioned Homebrew tap                  |
+| Supported runtime | Debian/Ubuntu and Homebrew on Linux; macOS is CPU-only            |
 
 The supervisor is the source of truth. The CLI is a thin client and does not need to remain open after starting a job.
 
@@ -45,7 +46,8 @@ The supervisor is the source of truth. The CLI is a thin client and does not nee
 - Record resource usage without requiring changes to training code.
 - Emit durable, deduplicated events.
 - Deliver useful notifications with retries and visible delivery failures.
-- Remain easy to install and operate on one private server.
+- Install, upgrade, and uninstall cleanly through APT or Homebrew.
+- Remain easy to operate on one private server.
 
 ### Non-goals for version 1
 
@@ -67,7 +69,7 @@ gpu-run submit --name wiki-train --gpu 0 -- python train.py --epochs 100
 
 Example response:
 
-```text
+```
 Submitted job 01J9Q7A6Q6K4M7YFM2P0CXH1TP (wiki-train)
 State: RUNNING
 Logs: ~/.local/state/gpu-run/jobs/01J9Q7A6Q6K4M7YFM2P0CXH1TP/
@@ -88,9 +90,130 @@ gpu-run doctor
 
 `logs --follow` replaces the ambiguous idea of attaching to a job. Interactive TTY jobs are outside the version 1 scope.
 
+### 4.1 Install with APT
+
+The project publishes a signed APT repository. Setup documentation must instruct users to verify the repository signing-key fingerprint before trusting it.
+
+```bash
+curl -fsSLo /tmp/gpu-run-archive-keyring.gpg \
+  https://packages.example.com/gpu-run-archive-keyring.gpg
+sudo install -m 0644 /tmp/gpu-run-archive-keyring.gpg \
+  /usr/share/keyrings/gpu-run-archive-keyring.gpg
+
+echo "deb [signed-by=/usr/share/keyrings/gpu-run-archive-keyring.gpg] https://packages.example.com/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/gpu-run.list >/dev/null
+
+sudo apt update
+sudo apt install gpu-run
+```
+
+The released project must replace `packages.example.com` with its real package host and publish the expected key fingerprint on a separately controlled HTTPS page.
+
+### 4.2 Install with Homebrew
+
+Version 1 ships through a project-owned tap:
+
+```bash
+brew tap OWNER/tap
+brew install gpu-run
+```
+
+Admission to `homebrew-core` is a later distribution goal and is not required for version 1.
+
+### 4.3 Start the per-user service
+
+Package installation does not silently start a daemon for whichever user invoked `sudo`. After either installation method, each user explicitly installs and starts their service:
+
+```bash
+gpu-run service install
+gpu-run service start
+gpu-run doctor
+```
+
+On Linux, these commands manage a systemd user unit. On macOS, they manage a LaunchAgent. The Homebrew formula may additionally expose:
+
+```bash
+brew services start gpu-run
+```
+
+APT and Homebrew upgrades must preserve configuration, state, job logs, and the SQLite database. Uninstalling the package must stop installed service definitions but must not delete user data. Data removal requires a separate explicit command.
+
+### 4.4 Distribution and release engineering
+
+Every tagged release produces immutable artifacts from the same source commit:
+
+- `.deb` packages for supported Debian and Ubuntu architectures;
+- platform archives consumed by the Homebrew formula;
+- SHA-256 checksum files;
+- a software bill of materials;
+- release notes and database-migration notes; and
+- signatures or attestations for published artifacts.
+
+The preferred package payload is a self-contained executable so the project does not depend on the host’s Python environment. The APT package also includes shell completions, documentation, and the service template. The Homebrew formula installs the same versioned executable and defines a service stanza.
+
+Initial platform support:
+
+| Package target               | Support level                                           |
+| ---------------------------- | ------------------------------------------------------- |
+| Debian/Ubuntu `amd64`        | Required; full NVIDIA GPU functionality                 |
+| Debian/Ubuntu `arm64`        | Optional until CI and hardware validation exist         |
+| Homebrew Linux `x86_64`      | Required; full GPU functionality when NVML is available |
+| Homebrew macOS Apple silicon | Supported for CPU-only jobs and development             |
+| Homebrew macOS Intel         | Best effort                                             |
+
+Homebrew availability must not imply NVIDIA GPU support on macOS. `gpu-run doctor` reports this limitation clearly, and missing NVML remains a non-fatal capability check.
+
+#### APT repository requirements
+
+The APT repository must:
+
+- publish signed `InRelease` metadata;
+- use a dedicated offline-controlled signing key;
+- provide a documented key-rotation procedure;
+- retain at least the current and previous stable package versions;
+- avoid deprecated `apt-key` instructions;
+- declare supported architectures and minimum distributions; and
+- validate install, upgrade, rollback, and uninstall behavior in clean containers.
+
+Package scripts must be non-interactive and idempotent. They must never delete user state or start a per-user supervisor from a root maintainer script.
+
+#### Homebrew tap requirements
+
+The project-owned tap contains a versioned `Formula/gpu-run.rb` with:
+
+- immutable release URLs;
+- SHA-256 checksums;
+- platform and architecture selection;
+- a service stanza;
+- shell completions; and
+- a formula test that runs `gpu-run --version` and a temporary-state smoke test.
+
+Release automation updates the formula only after its referenced artifacts have been published and verified. The formula must not install from a mutable branch.
+
+#### Versioning and upgrades
+
+The project uses semantic versioning. Database migrations run automatically on supervisor startup only after a backup succeeds. A package downgrade is refused when the installed binary cannot read the current schema; documented rollback restores the matching database backup.
+
+The CLI and supervisor perform a protocol-version handshake. During a package upgrade, they must either communicate safely or return a clear restart-required error.
+
+#### Release pipeline
+
+A release is published only after the pipeline:
+
+1. builds artifacts in clean, pinned environments;
+2. runs unit, integration, packaging, and migration tests;
+3. generates checksums and the software bill of materials;
+4. signs or attests the artifacts;
+5. publishes immutable release archives;
+6. publishes and signs the APT repository metadata;
+7. updates and tests the Homebrew formula; and
+8. performs fresh-install and upgrade smoke tests from both channels.
+
+Publishing uses short-lived, least-privilege CI credentials. A failed channel publication must be visible and retryable without rebuilding different bytes for the same version.
+
 ## 5. Architecture
 
-```text
+```
 CLI
  │
  │ Unix-domain socket
@@ -107,7 +230,7 @@ Supervisor ──► Process group ──► Training process and children
 
 The CLI validates input, sends a local request to the supervisor, and formats the response. It never writes directly to SQLite.
 
-If the supervisor is unavailable, the CLI returns an actionable error and points to `gpu-run doctor`. Installation should provide a user-level systemd service where systemd is available. A foreground supervisor command remains available for other environments:
+If the supervisor is unavailable, the CLI returns an actionable error and points to `gpu-run doctor`. Installation provides a user-service template for systemd on Linux and launchd on macOS. A foreground supervisor command remains available for development and unsupported init systems:
 
 ```bash
 gpu-run supervisor
@@ -187,11 +310,11 @@ Delivery behavior:
 - redacted error recording; and
 - manual retry through the CLI.
 
-Notification failure never changes the job's state.
+Notification failure never changes the job’s state.
 
 ## 6. Job lifecycle
 
-```text
+```
 SUBMITTED ──► STARTING ──► RUNNING ──► SUCCEEDED
     │             │           ├──────► FAILED
     │             │           ├──────► CANCELLED
@@ -229,70 +352,70 @@ SQLite runs in WAL mode with foreign keys enabled and a busy timeout. Schema mig
 
 ### `jobs`
 
-| Column | Purpose |
-| --- | --- |
-| `id` | Primary key |
-| `name` | User-facing name |
-| `argv_json` | Exact argument vector |
-| `uses_shell` | Whether shell execution was requested |
-| `state` | Current lifecycle state |
-| `cwd` | Working directory |
-| `env_redacted_json` | Non-secret environment metadata |
-| `pid` / `process_started_at` | Process identity used for reconciliation |
-| `boot_id` | Host boot identity |
-| `submitted_at` / `started_at` / `finished_at` | UTC timestamps |
-| `exit_code` / `term_signal` | Exit result |
-| `parent_job_id` | Source job when retried |
-| `stdout_path` / `stderr_path` | Log locations |
+| Column                                        | Purpose                                  |
+| --------------------------------------------- | ---------------------------------------- |
+| `id`                                          | Primary key                              |
+| `name`                                        | User-facing name                         |
+| `argv_json`                                   | Exact argument vector                    |
+| `uses_shell`                                  | Whether shell execution was requested    |
+| `state`                                       | Current lifecycle state                  |
+| `cwd`                                         | Working directory                        |
+| `env_redacted_json`                           | Non-secret environment metadata          |
+| `pid` / `process_started_at`                  | Process identity used for reconciliation |
+| `boot_id`                                     | Host boot identity                       |
+| `submitted_at` / `started_at` / `finished_at` | UTC timestamps                           |
+| `exit_code` / `term_signal`                   | Exit result                              |
+| `parent_job_id`                               | Source job when retried                  |
+| `stdout_path` / `stderr_path`                 | Log locations                            |
 
 ### `job_state_transitions`
 
-| Column | Purpose |
-| --- | --- |
-| `id` | Primary key |
-| `job_id` | Job reference |
-| `from_state` / `to_state` | Validated transition |
-| `occurred_at` | UTC timestamp |
-| `reason_json` | Structured, redacted reason |
+| Column                    | Purpose                     |
+| ------------------------- | --------------------------- |
+| `id`                      | Primary key                 |
+| `job_id`                  | Job reference               |
+| `from_state` / `to_state` | Validated transition        |
+| `occurred_at`             | UTC timestamp               |
+| `reason_json`             | Structured, redacted reason |
 
 ### `events`
 
-| Column | Purpose |
-| --- | --- |
-| `id` | Primary key |
-| `job_id` | Optional job reference |
-| `event_type` | Stable event name |
-| `occurred_at` | UTC timestamp |
-| `payload_json` | Versioned structured payload |
-| `dedupe_key` | Unique key preventing duplicate emission |
+| Column         | Purpose                                  |
+| -------------- | ---------------------------------------- |
+| `id`           | Primary key                              |
+| `job_id`       | Optional job reference                   |
+| `event_type`   | Stable event name                        |
+| `occurred_at`  | UTC timestamp                            |
+| `payload_json` | Versioned structured payload             |
+| `dedupe_key`   | Unique key preventing duplicate emission |
 
 ### `metric_samples`
 
-| Column | Purpose |
-| --- | --- |
-| `job_id` / `device_id` | Job and optional GPU reference |
-| `sampled_at` | UTC timestamp |
-| `cpu_percent` / `rss_bytes` | Process-tree metrics |
-| `gpu_util_percent` / `gpu_memory_bytes` | GPU metrics |
-| `temperature_c` / `power_watts` | Device metrics |
-| `attribution` | `job`, `device`, or `unknown` |
+| Column                                  | Purpose                        |
+| --------------------------------------- | ------------------------------ |
+| `job_id` / `device_id`                  | Job and optional GPU reference |
+| `sampled_at`                            | UTC timestamp                  |
+| `cpu_percent` / `rss_bytes`             | Process-tree metrics           |
+| `gpu_util_percent` / `gpu_memory_bytes` | GPU metrics                    |
+| `temperature_c` / `power_watts`         | Device metrics                 |
+| `attribution`                           | `job`, `device`, or `unknown`  |
 
 ### `notification_deliveries`
 
-| Column | Purpose |
-| --- | --- |
-| `id` | Primary key |
-| `event_id` / `provider` | Unique delivery target |
-| `state` | `PENDING`, `SENDING`, `SENT`, or `DEAD` |
-| `attempt_count` / `next_attempt_at` | Retry control |
-| `last_error_redacted` | Safe diagnostic message |
-| `sent_at` | Successful delivery time |
+| Column                              | Purpose                                 |
+| ----------------------------------- | --------------------------------------- |
+| `id`                                | Primary key                             |
+| `event_id` / `provider`             | Unique delivery target                  |
+| `state`                             | `PENDING`, `SENDING`, `SENT`, or `DEAD` |
+| `attempt_count` / `next_attempt_at` | Retry control                           |
+| `last_error_redacted`               | Safe diagnostic message                 |
+| `sent_at`                           | Successful delivery time                |
 
 ## 9. Files and directories
 
 Use platform-appropriate XDG directories:
 
-```text
+```
 ~/.config/gpu-run/config.toml
 ~/.local/state/gpu-run/gpu-run.db
 ~/.local/state/gpu-run/jobs/<job-id>/stdout.log
@@ -346,26 +469,28 @@ Secrets are read from named environment variables or a future secret-provider in
 
 ## 11. Technology choices
 
-| Concern | Choice |
-| --- | --- |
-| Language | Python 3.11+ |
-| CLI | Typer |
-| Local protocol | Versioned JSON messages over a Unix-domain socket |
-| Database | SQLite using the standard `sqlite3` module initially |
-| GPU monitoring | NVIDIA Management Library through `nvidia-ml-py` |
-| Host monitoring | `psutil` |
-| Configuration | TOML through `tomllib` |
-| Validation | Pydantic at external boundaries only |
-| Telegram client | `httpx` against the Bot API |
-| Email | Standard-library SMTP client |
-| Testing | pytest |
-| Packaging | `pyproject.toml` |
+| Concern                     | Choice                                                    |
+| --------------------------- | --------------------------------------------------------- |
+| Language                    | Python 3.11+                                              |
+| CLI                         | Typer                                                     |
+| Local protocol              | Versioned JSON messages over a Unix-domain socket         |
+| Database                    | SQLite using the standard `sqlite3` module initially      |
+| GPU monitoring              | NVIDIA Management Library through `nvidia-ml-py`          |
+| Host monitoring             | `psutil`                                                  |
+| Configuration               | TOML through `tomllib`                                    |
+| Validation                  | Pydantic at external boundaries only                      |
+| Telegram client             | `httpx` against the Bot API                               |
+| Email                       | Standard-library SMTP client                              |
+| Testing                     | pytest                                                    |
+| Application packaging       | `pyproject.toml` plus a self-contained executable builder |
+| Linux distribution          | Debian package and signed APT repository                  |
+| Cross-platform distribution | Project-owned Homebrew tap                                |
 
 Avoiding an ORM in version 1 keeps transactions, migrations, and the outbox behavior visible. SQLAlchemy can be introduced later if the data model becomes complex enough to justify it.
 
 ## 12. Proposed source layout
 
-```text
+```
 gpu-run/
 ├── README.md
 ├── LICENSE
@@ -396,9 +521,16 @@ gpu-run/
 │       └── repositories.py
 ├── tests/
 │   ├── integration/
+│   ├── packaging/
 │   └── unit/
 ├── packaging/
-│   └── gpu-run.service
+│   ├── apt/
+│   ├── homebrew/Formula/gpu-run.rb
+│   ├── systemd/gpu-run.service
+│   └── launchd/com.example.gpu-run.plist
+├── release/
+│   ├── checksums/
+│   └── sbom/
 └── docs/
     ├── operations.md
     ├── configuration.md
@@ -461,6 +593,23 @@ Exit criteria:
 - Heuristic alerts are labeled as suspected conditions.
 - Provider credentials are redacted from all diagnostic paths.
 
+### Milestone 5: APT and Homebrew distribution
+
+- Reproducible self-contained release artifacts.
+- Signed APT repository and key-rotation documentation.
+- Project-owned Homebrew tap and service stanza.
+- Per-user systemd and launchd service installation.
+- Checksums, software bill of materials, release notes, and migration notes.
+- Automated fresh-install, upgrade, downgrade-guard, and uninstall tests.
+
+Exit criteria:
+
+- A new supported host can install with the documented APT or Homebrew commands.
+- Both channels report the same version and install artifacts from the same source commit.
+- An upgrade preserves configuration, database contents, and logs.
+- An uninstall leaves user data intact and explains how to remove it explicitly.
+- Package and repository verification fails closed when artifacts are modified.
+
 ## 14. Testing strategy
 
 ### Unit tests
@@ -483,6 +632,17 @@ Exit criteria:
 - mocked NVML failures; and
 - Telegram and SMTP timeout/retry behavior.
 
+### Packaging tests
+
+- fresh APT and Homebrew installation;
+- version parity between both channels;
+- user-service install, start, stop, and restart;
+- upgrade with database migration and state preservation;
+- downgrade rejection for incompatible schemas;
+- non-interactive package scripts;
+- uninstall without user-data deletion; and
+- checksum, repository-signature, and formula validation.
+
 ### Fault-injection tests
 
 - host or supervisor termination between a state change and notification delivery;
@@ -495,13 +655,16 @@ Exit criteria:
 
 - Bind only to a user-owned Unix-domain socket; do not open a TCP listener.
 - Enforce restrictive file and socket permissions.
-- Execute argument vectors directly unless the user explicitly selects `--shell`.
+- Execute argument vectors directly unless the user explicitly selects `-shell`.
 - Redact values identified as secrets before persistence or logging.
 - Apply request-size and log-line-size limits.
 - Rotate logs and bound metrics retention to prevent unbounded disk growth.
-- Store timestamps in UTC and render them in the user's local timezone.
+- Store timestamps in UTC and render them in the user’s local timezone.
 - Pin supported dependency ranges and publish database migration notes.
-- Back up the SQLite database with SQLite's online backup mechanism, not by copying a live database file.
+- Back up the SQLite database with SQLite’s online backup mechanism, not by copying a live database file.
+- Sign APT metadata and publish immutable Homebrew checksums.
+- Protect release credentials with least privilege and short lifetimes.
+- Never curl-pipe an installer into a shell in official documentation.
 
 ## 16. Deferred evolution
 
@@ -518,7 +681,7 @@ Multi-host scheduling, a web dashboard, and automatic placement should be separa
 
 ## 17. Definition of done for version 1
 
-Version 1 is complete when one user can install the package on a Linux GPU server and can:
+Version 1 is complete when one user can install the package from the supported APT repository or Homebrew tap and can:
 
 1. submit a non-interactive job;
 2. disconnect from SSH without affecting it;
@@ -526,6 +689,7 @@ Version 1 is complete when one user can install the package on a Linux GPU serve
 4. stop the entire process tree predictably;
 5. recover truthful state after a supervisor restart;
 6. view bounded host and NVIDIA GPU metrics;
-7. receive deduplicated terminal-state notifications despite temporary network failure; and
-8. diagnose common installation and configuration problems without exposing secrets.
-
+7. receive deduplicated terminal-state notifications despite temporary network failure;
+8. diagnose common installation and configuration problems without exposing secrets;
+9. upgrade without losing configuration, database state, or logs; and
+10. uninstall the program without silently deleting user data.
