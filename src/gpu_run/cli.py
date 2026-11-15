@@ -17,7 +17,13 @@ from typing import Any, List, Optional
 
 import typer
 
-from gpu_run.client import ClientError, SupervisorClient, SupervisorError, SupervisorUnavailable
+from gpu_run.client import (
+    BrokerViewClient,
+    ClientError,
+    SupervisorClient,
+    SupervisorError,
+    SupervisorUnavailable,
+)
 from gpu_run.config import Config, ConfigError, load_config
 from gpu_run.durations import DurationError, format_duration, parse_duration
 from gpu_run.lifecycle import JobState
@@ -235,6 +241,65 @@ def retry(ctx: typer.Context, job_id: str = typer.Argument(..., help="Job id or 
 
 
 @app.command()
+def gpus(ctx: typer.Context) -> None:
+    """Show every GPU on this server: who holds it, for which job, and how busy it is."""
+    view = _broker_request(ctx.obj, "gpus").payload
+    rows = []
+    for gpu in view.gpus:
+        job = "-"
+        if gpu.job_name:
+            held = ""
+            if gpu.held_since:
+                held = f" ({format_duration(_seconds_since(gpu.held_since))})"
+            job = _truncate(gpu.job_name, 24) + held
+        rows.append(
+            (
+                str(gpu.index),
+                _truncate(gpu.model.removeprefix("NVIDIA "), 14),
+                gpu.holder or "-",
+                job,
+                f"{gpu.utilization_percent:.0f}%" if gpu.utilization_percent is not None else "-",
+                _memory(gpu.memory_used, gpu.memory_total),
+                gpu.state + (" (drain pending)" if gpu.drained and gpu.state != "drained" else ""),
+            )
+        )
+    if rows:
+        _print_table(("GPU", "MODEL", "HOLDER", "JOB", "UTIL", "MEMORY", "STATE"), rows)
+    else:
+        typer.echo("The GPU broker reports no GPUs on this server.")
+    if view.queue:
+        typer.echo("")
+        typer.echo(f"Queue: {len(view.queue)} waiting request(s)")
+        for request in view.queue:
+            typer.echo(
+                f"  {request.position}. {request.username}  {_truncate(request.job_name, 24)}  "
+                f"{_gpu_count(request.gpus)}  waiting {format_duration(_seconds_since(request.requested_at))}"
+                f"  ({request.reason})"
+            )
+
+
+@app.command()
+def queue(ctx: typer.Context) -> None:
+    """Show every waiting GPU request, in order, and why each one waits."""
+    requests = _broker_request(ctx.obj, "queue").payload.requests
+    if not requests:
+        typer.echo("No GPU requests are waiting.")
+        return
+    rows = [
+        (
+            str(request.position),
+            request.username,
+            _truncate(request.job_name or request.job_id[:12], 24),
+            str(request.gpus),
+            format_duration(_seconds_since(request.requested_at)),
+            request.reason,
+        )
+        for request in requests
+    ]
+    _print_table(("#", "USER", "JOB", "GPUS", "WAITING", "REASON"), rows)
+
+
+@app.command()
 def supervisor(ctx: typer.Context) -> None:
     """Run the supervisor in the foreground (normally a systemd user service)."""
     import logging
@@ -254,6 +319,25 @@ def supervisor(ctx: typer.Context) -> None:
 def _request(state: _State, msg_type: str, payload: dict[str, Any] | None = None):
     try:
         return state.client.request(msg_type, payload)
+    except ClientError as exc:
+        _client_failure(exc)
+
+
+def _broker_request(state: _State, msg_type: str):
+    if state.config.server.broker == "local":
+        _fail(
+            "this supervisor is in local mode (server.broker = \"local\"), "
+            "so there is no shared GPU broker to ask",
+            EXIT_REFUSED,
+        )
+    client = BrokerViewClient(state.config.server.broker_socket)
+    try:
+        return client.request(msg_type, {})
+    except SupervisorUnavailable as exc:
+        _fail(
+            f"{exc}\nAsk your admin whether the broker is running (`systemctl status gpu-broker`).",
+            EXIT_UNAVAILABLE,
+        )
     except ClientError as exc:
         _client_failure(exc)
 
@@ -308,6 +392,8 @@ def _state_line(job) -> str:
     state = job.state
     if state == JobState.QUEUED and job.queue_position:
         return f"QUEUED (position {job.queue_position} in the queue)"
+    if state == JobState.QUEUED and job.waiting_reason:
+        return f"QUEUED ({job.waiting_reason})"
     if state in (JobState.SUCCEEDED, JobState.FAILED) and job.exit_code is not None:
         return f"{state} (exit code {job.exit_code})"
     if state == JobState.FAILED and job.term_signal is not None:
@@ -351,6 +437,21 @@ def _runtime(job) -> str:
     start = datetime.fromisoformat(job.started_at)
     end = datetime.fromisoformat(job.finished_at) if job.finished_at else datetime.now(timezone.utc)
     return format_duration(max((end - start).total_seconds(), 0))
+
+
+def _seconds_since(timestamp: str) -> float:
+    return max((datetime.now(timezone.utc) - datetime.fromisoformat(timestamp)).total_seconds(), 0)
+
+
+def _memory(used: Optional[int], total: Optional[int]) -> str:
+    if total is None:
+        return "-"
+    gib = 2**30
+    return f"{(used or 0) / gib:.1f}/{total / gib:.1f} GiB"
+
+
+def _gpu_count(n: int) -> str:
+    return f"{n} GPU" + ("" if n == 1 else "s")
 
 
 def _truncate(text: str, width: int) -> str:
