@@ -1379,7 +1379,15 @@ def run_foreground(config: Config) -> int:
     else:
         log.info("using the system GPU broker at %s", config.server.broker_socket)
         backend = RemoteBackend(config.server.broker_socket)
-    supervisor = Supervisor(config, broker=backend)
+    from gpu_run.notifications.telegram import telegram_from_env
+
+    telegram = config.notifications.telegram
+    provider, problem = telegram_from_env(telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ)
+    if problem:
+        log.warning("%s", problem)
+    supervisor = Supervisor(
+        config, broker=backend, notification_providers={"telegram": provider} if provider else None
+    )
 
     async def _serve() -> None:
         loop = asyncio.get_running_loop()

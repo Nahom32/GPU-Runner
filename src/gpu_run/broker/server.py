@@ -103,6 +103,7 @@ class Broker:
         pid_owner: Callable[[int], int | None] | None = None,
         notification_providers: dict[str, Provider] | None = None,
         outbox_interval: float = 1.0,
+        secrets: Iterable[str] = (),
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
@@ -112,7 +113,7 @@ class Broker:
         self._extra_listeners = list(extra_listeners)
         self._resolve_identity = resolve_identity
         self._lookup_identity = lookup_identity
-        self._secrets: set[str] = set()
+        self._secrets: set[str] = {secret for secret in secrets if secret}
         self._providers: dict[str, Provider] = dict(notification_providers or {})
         self.outbox_interval = outbox_interval
         self._outbox: Outbox | None = None
@@ -1423,7 +1424,18 @@ def main(argv: list[str] | None = None) -> int:
     except BrokerConfigError as exc:
         log.error("%s", exc)
         return 2
-    broker = Broker(config, gpus=_gpu_backend())
+    from gpu_run.notifications.telegram import telegram_from_env
+
+    telegram = config.notifications.telegram
+    provider, problem = telegram_from_env(telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ)
+    if problem:
+        log.warning("%s", problem)
+    broker = Broker(
+        config,
+        gpus=_gpu_backend(),
+        notification_providers={"telegram": provider} if provider else None,
+        secrets=[os.environ.get(telegram.token_env, ""), os.environ.get(telegram.chat_id_env, "")],
+    )
 
     async def _serve() -> None:
         loop = asyncio.get_running_loop()
