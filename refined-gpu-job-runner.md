@@ -293,9 +293,11 @@ Broker events (audit trail and admin alerts):
 - `UNLEASED_GPU_USE`, `POLICY_VIOLATION`, `GPU_HEALTH_WARNING`
 - `ADMIN_ACTION` (every `admin` command, with the caller), `POLICY_RELOADED`, `POLICY_REJECTED`
 
-State changes and notification requests are committed in the same SQLite transaction. A worker drains the outbox with exponential backoff and jitter, a maximum attempt count, provider timeouts, no duplicate delivery per provider and event, and redacted error recording. A notification failure never changes job or lease state.
+Every event type is declared in one catalog (`events/models.py`) with the daemon that emits it and the payload fields it must carry. Each event is validated and redacted as it is written.
 
-Users configure their own Telegram chat for their job events. The admin configures a chat for broker alerts.
+State changes and notification requests are committed in the same SQLite transaction. A worker drains the outbox with exponential backoff and jitter (or the provider's `retry_after`, if longer), a maximum attempt count, provider timeouts, at most one delivery per provider and event (a unique index), and redacted error recording. Permanent errors (a wrong token or chat) end a delivery at once. A delivery that fails for good records `NOTIFICATION_FAILED`, which is never itself notified. A delivery interrupted mid-send by a crash is retried after a restart, so that one message may arrive twice. A notification failure never changes job or lease state.
+
+Users configure their own Telegram chat for their job events. `JOB_STARTED` is sent only when the job had to wait for its GPUs. The admin configures a chat for broker alerts in `broker.toml`'s `[notifications]` section (default events: `UNLEASED_GPU_USE`, `LEASE_ORPHANED`, `LEASE_CONFLICT`, `POLICY_VIOLATION`, `POLICY_REJECTED`, `GPU_HEALTH_WARNING`). Messages are plain text.
 
 ## 6. Access control and policy
 
@@ -539,6 +541,14 @@ max_queued = 4                # per user, until the policy file overrides it
 [monitoring]
 interval = "10s"              # GPU sampling and policing
 retention = "14d"             # how long GPU samples are kept
+
+[notifications]               # admin alerts
+enabled_events = ["UNLEASED_GPU_USE", "LEASE_ORPHANED", "LEASE_CONFLICT", "POLICY_VIOLATION", "POLICY_REJECTED", "GPU_HEALTH_WARNING"]
+
+[notifications.telegram]
+enabled = true
+token_env = "GPU_BROKER_TELEGRAM_BOT_TOKEN"
+chat_id_env = "GPU_BROKER_TELEGRAM_CHAT_ID"
 ```
 
 `GPU_BROKER_FAKE_GPUS=N` makes the broker serve N fake GPUs. It is for development and tests on hosts without NVIDIA GPUs, and the broker logs a warning when it is set.
@@ -562,11 +572,13 @@ backup_count = 3
 [notifications]
 enabled_events = ["JOB_STARTED", "JOB_SUCCEEDED", "JOB_FAILED", "JOB_LOST", "JOB_TIMED_OUT", "JOB_PREEMPTED"]
 max_attempts = 8
+retry_base_seconds = 5        # first retry delay; doubles each attempt, with jitter
 
 [notifications.telegram]
 enabled = true
 token_env = "GPU_RUN_TELEGRAM_BOT_TOKEN"
 chat_id_env = "GPU_RUN_TELEGRAM_CHAT_ID"
+api_url = "https://api.telegram.org"   # or a self-hosted Bot API server
 ```
 
 `JOB_STARTED` notifications are sent only for jobs that waited in the queue. Users can raise their own limits only up to what the policy allows. The per-user config cannot override the policy.
@@ -707,7 +719,7 @@ The fake NVML adapter and the injectable identity seam let the full suite run on
 - The broker never executes user-supplied code or paths.
 - Enforce restrictive file and socket permissions (section 10).
 - Execute argument vectors directly unless the user selects `--shell`.
-- Redact secrets before persistence or logging.
+- Redact secrets before persistence or logging. Both daemons silence `httpx`'s per-request logging (Telegram request URLs contain the bot token) and pass every log record, tracebacks included, through a filter that redacts their configured secrets.
 - Apply request-size, log-line-size, and per-user queue-length limits, so no single user can exhaust the broker.
 - Bound log, metric, and audit growth.
 - Store timestamps in UTC and render them in the user's local time zone.
