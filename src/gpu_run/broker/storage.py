@@ -131,6 +131,20 @@ _STEPS: tuple[tuple[int, Sequence[str]], ...] = (
     ),
 )
 
+_STEPS = _STEPS + (
+    (
+        2,
+        (
+            # Why a running lease is being stopped (admin_kill, preempted), so its
+            # release is recorded with that reason; and when it was preempted, which
+            # places the job's copy in the queue.
+            "ALTER TABLE leases ADD COLUMN pending_reason TEXT",
+            "ALTER TABLE leases ADD COLUMN pending_at TEXT",
+            "CREATE INDEX audit_events_time ON audit_events (occurred_at)",
+        ),
+    ),
+)
+
 BROKER_SCHEMA = migrations.Schema("_gpu_broker_migrations", _STEPS)
 
 
@@ -317,6 +331,31 @@ class BrokerStore:
         row = cursor.fetchone()
         return self._lease(cursor, row) if row else None
 
+    def set_pending(self, lease_id: str, reason: str, *, now: str | None = None,
+                    event: Mapping[str, Any] | None = None) -> None:
+        when = now or _utc_now()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE leases SET pending_reason = ?, pending_at = ? WHERE id = ?", (reason, when, lease_id)
+            )
+            self._event(event, when)
+
+    def find_live_job(self, job_ref: str) -> dict[str, Any] | None:
+        """The live lease for a job id, whoever owns it (job ids are unique)."""
+        cursor = self._conn.execute(
+            "SELECT * FROM leases WHERE job_ref = ? AND state IN ('QUEUED', 'ACTIVE', 'ORPHANED')", (job_ref,)
+        )
+        row = cursor.fetchone()
+        return self._lease(cursor, row) if row else None
+
+    def latest_lease(self, uid: int, job_ref: str) -> dict[str, Any] | None:
+        cursor = self._conn.execute(
+            "SELECT * FROM leases WHERE uid = ? AND job_ref = ? ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+            (uid, job_ref),
+        )
+        row = cursor.fetchone()
+        return self._lease(cursor, row) if row else None
+
     def find_live(self, uid: int, job_ref: str) -> dict[str, Any] | None:
         cursor = self._conn.execute(
             "SELECT * FROM leases WHERE uid = ? AND job_ref = ? AND state IN ('QUEUED', 'ACTIVE', 'ORPHANED')",
@@ -374,11 +413,24 @@ class BrokerStore:
         with self._conn:
             self._event(event, now)
 
-    def audit_events(self, *, lease_id: str | None = None) -> list[dict[str, Any]]:
-        if lease_id is None:
-            cursor = self._conn.execute("SELECT * FROM audit_events ORDER BY id")
+    def audit_events(self, *, lease_id: str | None = None, since: str | None = None,
+                     limit: int | None = None) -> list[dict[str, Any]]:
+        clauses, args = [], []
+        if lease_id is not None:
+            clauses.append("lease_id = ?")
+            args.append(lease_id)
+        if since is not None:
+            clauses.append("occurred_at >= ?")
+            args.append(since)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        if limit is not None:
+            # The most recent *limit* events, still in chronological order.
+            cursor = self._conn.execute(
+                f"SELECT * FROM (SELECT * FROM audit_events{where} ORDER BY id DESC LIMIT ?) ORDER BY id",
+                (*args, limit),
+            )
         else:
-            cursor = self._conn.execute("SELECT * FROM audit_events WHERE lease_id = ? ORDER BY id", (lease_id,))
+            cursor = self._conn.execute(f"SELECT * FROM audit_events{where} ORDER BY id", args)
         events = [_row(cursor, row) for row in cursor.fetchall()]
         for event in events:
             event["payload"] = json.loads(event.pop("payload_json"))

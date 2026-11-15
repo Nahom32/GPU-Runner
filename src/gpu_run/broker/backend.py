@@ -108,7 +108,8 @@ class LocalBackend(_Callbacks):
         self.local.check(gpus=gpus, gpu_ids=gpu_ids)
 
     async def request(self, job_id: str, *, job_name: str = "", gpus: int,
-                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None) -> None:
+                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None,
+                      preempted_from: str | None = None) -> None:
         self.local.request(job_id, gpus=gpus, gpu_ids=gpu_ids, walltime_seconds=walltime_seconds)
 
     def cancel(self, job_id: str) -> None:
@@ -341,11 +342,12 @@ class RemoteBackend(_Callbacks):
             return
 
     async def request(self, job_id: str, *, job_name: str = "", gpus: int,
-                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None) -> None:
+                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None,
+                      preempted_from: str | None = None) -> None:
         if not self._ready:
             return  # requested again by _resync once connected
         payload = {"job_id": job_id, "job_name": job_name, "gpus": gpus, "gpu_ids": gpu_ids,
-                   "walltime_seconds": walltime_seconds}
+                   "walltime_seconds": walltime_seconds, "preempted_from": preempted_from}
         try:
             reply = await self._call("lease.request", payload)
         except BrokerUnavailable:
@@ -353,6 +355,11 @@ class RemoteBackend(_Callbacks):
         except _BrokerError as exc:
             if exc.code in ("request_denied", "queue_limit"):
                 raise LeaseDenied(exc.message) from exc
+            if exc.code == "admin_kill":
+                # An admin cancelled this job while we were away.
+                if self._on_stop is not None:
+                    self._on_stop(job_id, "admin_kill")
+                return
             log.warning("GPU broker refused job %s: %s", job_id, exc.message)
             return
         if reply.type == "lease.granted":

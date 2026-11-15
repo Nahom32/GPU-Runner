@@ -120,7 +120,9 @@ def test_the_broker_refuses_to_start_with_an_invalid_policy(start_broker):
 
 
 def test_sighup_reloads_the_policy(broker_dir):
-    (broker_dir / "policy.toml").write_text(ONE)
+    # The real test user is not in gpu-users, so open access for this broker.
+    open_access = '[access]\nusers_group = ""\n'
+    (broker_dir / "policy.toml").write_text(ONE + open_access)
     config = broker_dir / "broker.toml"
     config.write_text(
         f'[broker]\nsocket_path = "{broker_dir}/broker.sock"\nstate_dir = "{broker_dir}"\n'
@@ -141,7 +143,7 @@ def test_sighup_reloads_the_policy(broker_dir):
                 return False
 
         wait_until(up, timeout=15)
-        (broker_dir / "policy.toml").write_text(TWO)
+        (broker_dir / "policy.toml").write_text(TWO + open_access)
         os.kill(proc.pid, signal.SIGHUP)
 
         def reloaded():

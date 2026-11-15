@@ -243,6 +243,10 @@ class Broker:
                 await self._send(writer, "error", {"code": "identity", "message": str(exc)})
                 return
             conn = _Connection(identity=self._lookup_identity(who.uid), writer=writer)
+            refusal = self._refusal(conn.identity)
+            if refusal is not None:
+                await self._send(writer, "error", {"code": "not_authorized", "message": refusal})
+                return
             while True:
                 try:
                     line = await reader.readline()
@@ -319,6 +323,14 @@ class Broker:
         kind = message.type
         # Group membership is looked up on every request, so a usermod applies at once.
         conn.identity = self._lookup_identity(conn.identity.uid)
+        refusal = self._refusal(conn.identity)
+        if refusal is not None:
+            raise RequestError("not_authorized", refusal)
+        if kind.startswith("admin."):
+            if not self._is_admin(conn.identity):
+                group = self.policy.access.admins_group or "an admin group"
+                raise RequestError("forbidden", f"admin commands need membership in {group}")
+            return self._admin(conn.identity, kind, p)
         if kind == "gpus":
             return "gpus.view", {"gpus": self._gpu_views(), "queue": self._queue_views()}
         if kind == "queue":
@@ -345,6 +357,162 @@ class Broker:
             self._heartbeat(conn, p.lease_ids)
             return "ok", {}
         raise RequestError("protocol", f"unhandled message {kind!r}")
+
+    # ------------------------------------------------------------------
+    # access control (spec section 6.1)
+
+    def _is_admin(self, who: Identity) -> bool:
+        group = self.policy.access.admins_group
+        return who.uid == 0 or bool(group and who.in_group(group))
+
+    def _refusal(self, who: Identity) -> str | None:
+        """Why *who* may not use the broker at all, or None if they may."""
+        group = self.policy.access.users_group
+        if not group or who.in_group(group) or self._is_admin(who):
+            return None
+        return f"{who.username} is not in the {group} group, which may use the GPU broker; ask your admin"
+
+    # ------------------------------------------------------------------
+    # admin commands (spec section 4.2)
+
+    def _admin_event(self, actor: Identity, action: str, lease: dict[str, Any] | None = None, **details: Any) -> dict[str, Any]:
+        return {
+            "type": "ADMIN_ACTION",
+            "dedupe_key": new_id(),
+            "actor_uid": actor.uid,
+            "actor_username": actor.username,
+            "lease_id": lease["id"] if lease else None,
+            "payload": {"action": action, **details},
+        }
+
+    def _admin(self, actor: Identity, kind: str, p: Any) -> tuple[str, dict[str, Any]]:
+        if kind == "admin.status":
+            return "admin.status.view", self._admin_status()
+        if kind == "admin.reload":
+            result = self.reload_policy(actor)
+            return "admin.reload.result", {"accepted": result.accepted, "hash": result.hash, "error": result.error}
+        if kind in ("admin.drain", "admin.undrain"):
+            return self._admin_drain(actor, p.gpu, drain=kind == "admin.drain")
+        if kind == "admin.kill":
+            return self._admin_kill(actor, p.job_id)
+        if kind == "admin.preempt":
+            return self._admin_preempt(actor, p.job_id)
+        if kind == "admin.audit":
+            since = None
+            if p.since_seconds is not None:
+                since = datetime.fromtimestamp(self.clock() - p.since_seconds, tz=timezone.utc).isoformat()
+            events = self.store.audit_events(since=since, limit=p.limit)
+            return "admin.audit.view", {
+                "events": [
+                    {
+                        "occurred_at": e["occurred_at"],
+                        "event_type": e["event_type"],
+                        "actor": e["actor_username"],
+                        "lease_id": e["lease_id"],
+                        "payload": e["payload"],
+                    }
+                    for e in events
+                ]
+            }
+        raise RequestError("protocol", f"unhandled admin command {kind!r}")
+
+    def _admin_status(self) -> dict[str, Any]:
+        leases = [
+            {
+                "lease_id": lease["id"],
+                "username": lease["username"],
+                "job_id": lease["job_ref"],
+                "job_name": lease["job_name"],
+                "state": lease["state"],
+                "gpu_uuids": lease["gpu_uuids"],
+                "granted_at": lease["granted_at"],
+                "pending_reason": lease["pending_reason"],
+            }
+            for lease in self.store.live_leases()
+            if lease["state"] != "QUEUED"
+        ]
+        return {
+            "policy_hash": self.policy_hash,
+            "policy_path": self.config.broker.policy_path,
+            "connected_users": sorted(self._lookup_identity(uid).username for uid in self._supervisors),
+            "leases": leases,
+            "queue": self._queue_views(),
+            "gpus": self._gpu_views(),
+        }
+
+    def _find_gpu(self, ref: str) -> dict[str, Any]:
+        for gpu in self.store.gpus():
+            if gpu["uuid"] == ref or (ref.isdigit() and gpu["present"] and gpu["gpu_index"] == int(ref)):
+                return gpu
+        raise RequestError("not_found", f"no GPU {ref!r} on this host")
+
+    def _admin_drain(self, actor: Identity, ref: str, *, drain: bool) -> tuple[str, dict[str, Any]]:
+        gpu = self._find_gpu(ref)
+        action = "drain" if drain else "undrain"
+        self.store.set_drained(
+            gpu["uuid"], drain, by=actor.username,
+            event=self._admin_event(actor, action, gpu_uuid=gpu["uuid"], gpu_index=gpu["gpu_index"]),
+        )
+        self._kick()
+        if drain:
+            busy = gpu["uuid"] in self.store.busy_gpus()
+            note = "; its current lease keeps running until it ends" if busy else ""
+            return "admin.ok", {"message": f"GPU {gpu['gpu_index']} is drained: no new grants{note}"}
+        return "admin.ok", {"message": f"GPU {gpu['gpu_index']} is available again"}
+
+    def _admin_lease(self, job_id: str) -> dict[str, Any]:
+        lease = self.store.find_live_job(job_id)
+        if lease is None:
+            raise RequestError(
+                "not_found",
+                f"the broker knows no waiting or running GPU job {job_id!r} "
+                "(CPU-only jobs never reach the broker; their owner manages them)",
+            )
+        return lease
+
+    def _admin_kill(self, actor: Identity, job_id: str) -> tuple[str, dict[str, Any]]:
+        lease = self._admin_lease(job_id)
+        owner = lease["username"]
+        if lease["state"] == "QUEUED":
+            self.store.end_lease(
+                lease["id"], "CANCELLED", reason="admin_kill",
+                event=self._admin_event(actor, "kill", lease, job_id=job_id, holder=owner, state="QUEUED"),
+            )
+            self._push(lease["uid"], "job.stop", {"job_id": job_id, "reason": "admin_kill"})
+            self._kick()
+            return "admin.ok", {"message": f"cancelled {owner}'s queued job {job_id}"}
+        if lease["uid"] not in self._supervisors:
+            raise RequestError(
+                "supervisor_unreachable",
+                f"{owner}'s supervisor is not connected, so job {job_id} could not be stopped; "
+                "it keeps its GPUs until it exits",
+            )
+        self.store.set_pending(
+            lease["id"], "admin_kill",
+            event=self._admin_event(actor, "kill", lease, job_id=job_id, holder=owner, state=lease["state"]),
+        )
+        self.send_stop(lease["uid"], job_id, "admin_kill")
+        return "admin.ok", {"message": f"asked {owner}'s supervisor to stop job {job_id}"}
+
+    def _admin_preempt(self, actor: Identity, job_id: str) -> tuple[str, dict[str, Any]]:
+        lease = self._admin_lease(job_id)
+        owner = lease["username"]
+        if lease["state"] == "QUEUED":
+            raise RequestError("invalid_state", f"job {job_id} is not running; there is nothing to preempt")
+        if lease["uid"] not in self._supervisors:
+            raise RequestError(
+                "supervisor_unreachable",
+                f"{owner}'s supervisor is not connected, so job {job_id} could not be preempted",
+            )
+        self.store.set_pending(
+            lease["id"], "preempted",
+            event=self._admin_event(actor, "preempt", lease, job_id=job_id, holder=owner),
+        )
+        self.send_stop(lease["uid"], job_id, "preempted")
+        return "admin.ok", {
+            "message": f"asked {owner}'s supervisor to stop job {job_id}; "
+            "a copy will queue behind the requests already waiting"
+        }
 
     def _hello(self, conn: _Connection) -> tuple[str, dict[str, Any]]:
         uid = conn.identity.uid
@@ -376,6 +544,18 @@ class Broker:
                 existing = self.store.get_lease(existing["id"])
             return self._lease_reply(existing)
 
+        latest = self.store.latest_lease(who.uid, p.job_id)
+        if latest is not None and latest["end_reason"] == "admin_kill":
+            raise RequestError("admin_kill", f"job {p.job_id} was cancelled by an admin")
+
+        requested_at = _utc_now()
+        if p.preempted_from:
+            # The copy of a preempted job queues behind the requests that were
+            # already waiting when it was preempted, ahead of any made later.
+            original = self.store.latest_lease(who.uid, p.preempted_from)
+            if original is not None and original["end_reason"] == "preempted" and original["pending_at"]:
+                requested_at = original["pending_at"]
+
         try:
             uuids = self._resolve_ids(p.gpu_ids)
             walltime = self._admit(who, p.gpus, uuids, p.walltime_seconds)
@@ -403,7 +583,7 @@ class Broker:
                 "gpus_requested": p.gpus,
                 "gpu_uuids_requested": uuids,
                 "limits": enforcement.lease_limits(self._limits(who), walltime),
-                "requested_at": _utc_now(),
+                "requested_at": requested_at,
                 "boot_id": self.boot_id,
             }
         )
@@ -443,7 +623,7 @@ class Broker:
         if lease["state"] == "QUEUED":
             self.store.end_lease(lease["id"], "CANCELLED", reason="cancelled")
         else:
-            self._end(lease, "RELEASED", reason="released", actor=conn.identity)
+            self._end(lease, "RELEASED", reason=lease["pending_reason"] or "released", actor=conn.identity)
         self._kick()
 
     def _release(self, conn: _Connection, lease_id: str) -> None:
@@ -455,7 +635,7 @@ class Broker:
         if lease["state"] == "QUEUED":
             self.store.end_lease(lease_id, "CANCELLED", reason="cancelled")
         else:
-            self._end(lease, "RELEASED", reason="released", actor=conn.identity)
+            self._end(lease, "RELEASED", reason=lease["pending_reason"] or "released", actor=conn.identity)
         self._kick()
 
     def _reclaim(self, conn: _Connection, p: Any) -> tuple[str, dict[str, Any]]:
