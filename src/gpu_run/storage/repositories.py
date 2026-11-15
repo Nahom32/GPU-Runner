@@ -17,7 +17,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from gpu_run.storage import database, migrations
 
@@ -66,6 +66,10 @@ class Repository:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        # Set by the supervisor: validates and redacts each event as it is
+        # written and returns it with the providers to notify, so the
+        # notification is queued in the same transaction as the event.
+        self.event_hook: Callable[[str, dict[str, Any]], tuple[dict[str, Any], list[str]]] | None = None
 
     @classmethod
     @contextlib.contextmanager
@@ -271,7 +275,12 @@ class Repository:
         payload: Mapping[str, Any] | None,
         occurred_at: str | None,
     ) -> int:
-        """Insert one event inside the caller's transaction."""
+        """Insert one event (and its queued notifications) inside the caller's transaction."""
+        providers: list[str] = []
+        body = dict(payload or {})
+        if self.event_hook is not None:
+            body, providers = self.event_hook(event_type, body)
+        payload = body
         try:
             cursor = self._conn.execute(
                 """
@@ -292,7 +301,13 @@ class Repository:
             raise DuplicateEvent(
                 f"event {event_type!r} with dedupe_key {dedupe_key!r} already exists"
             ) from exc
-        return int(cursor.lastrowid)
+        event_id = int(cursor.lastrowid)
+        for provider in providers:
+            self._conn.execute(
+                "INSERT INTO notification_deliveries (event_id, provider, state) VALUES (?, ?, 'PENDING')",
+                (event_id, provider),
+            )
+        return event_id
 
     def events(self, job_id: str | None) -> list[str]:
         rows = self._conn.execute(

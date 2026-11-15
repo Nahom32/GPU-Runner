@@ -28,6 +28,9 @@ from typing import Any, Callable, Iterable
 
 from gpu_run.broker import identity as identity_module
 from gpu_run.broker import enforcement, policing
+from gpu_run.events import models as events
+from gpu_run.notifications.base import Provider
+from gpu_run.notifications.outbox import Backoff, Outbox
 from gpu_run.broker.config import BrokerConfig, BrokerConfigError, load_broker_config
 from gpu_run.broker.policy import DEFAULT_POLICY, Policy, PolicyError, load_policy
 from gpu_run.broker.resolution import EffectiveLimits, resolve
@@ -98,6 +101,9 @@ class Broker:
         resolve_identity: Callable[[Any], Identity] = identity_module.identify,
         lookup_identity: Callable[[int], Identity] = identity_module.resolve,
         pid_owner: Callable[[int], int | None] | None = None,
+        notification_providers: dict[str, Provider] | None = None,
+        outbox_interval: float = 1.0,
+        secrets: Iterable[str] = (),
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
@@ -107,6 +113,11 @@ class Broker:
         self._extra_listeners = list(extra_listeners)
         self._resolve_identity = resolve_identity
         self._lookup_identity = lookup_identity
+        self._secrets: set[str] = {secret for secret in secrets if secret}
+        self._providers: dict[str, Provider] = dict(notification_providers or {})
+        self.outbox_interval = outbox_interval
+        self._outbox: Outbox | None = None
+        self._outbox_task: asyncio.Task | None = None
         self.policy: Policy = DEFAULT_POLICY
         self.policy_hash: str | None = None
         self._pid_owner = pid_owner or _pid_owner
@@ -150,6 +161,17 @@ class Broker:
         for path, _ in self._extra_listeners:
             self._claim_socket(Path(path))
         self._store = self._stack.enter_context(BrokerStore.open(self.config.database_path()))
+        self._store.event_hook = self._on_event
+        self._outbox = Outbox(
+            self._store.connection,
+            events_table="audit_events",
+            providers=self._providers,
+            max_attempts=self.config.notifications.max_attempts,
+            secrets=self._secrets,
+            backoff=Backoff(base=self.config.notifications.retry_base_seconds),
+            on_dead=self._notification_dead,
+        )
+        self._outbox.recover()
         self._load_initial_policy()
         self._sync_inventory()
         self._recover()
@@ -157,6 +179,8 @@ class Broker:
         for path, fixed in self._extra_listeners:
             await self._listen(Path(path), fixed, group="")
         self._tick_task = asyncio.create_task(self._tick_loop(), name="gpu-broker-tick")
+        if self._providers:
+            self._outbox_task = asyncio.create_task(self._outbox_loop(), name="gpu-broker-outbox")
         log.info("broker listening on %s", self.config.socket_path())
 
     def request_shutdown(self) -> None:
@@ -170,7 +194,7 @@ class Broker:
             with contextlib.suppress(OSError):
                 path.unlink()
         self._socket_paths.clear()
-        tasks = [t for t in (self._tick_task, *self._client_tasks) if t is not None]
+        tasks = [t for t in (self._tick_task, self._outbox_task, *self._client_tasks) if t is not None]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -417,6 +441,36 @@ class Broker:
             "held_gpus": sum(len(lease["gpu_uuids"]) for lease in live if lease["state"] != "QUEUED"),
             "queued_requests": sum(1 for lease in live if lease["state"] == "QUEUED"),
         }
+
+    def _on_event(self, event_type: str, payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """Validate and redact each audit event as it is written; return the providers to notify."""
+        events.check(event_type, payload)
+        return events.redact_payload(payload, self._secrets), self._providers_for(event_type, payload)
+
+    def _providers_for(self, event_type: str, payload: dict[str, Any]) -> list[str]:
+        """Admin alerts: the event types the broker config asks to be told about."""
+        if not self._providers or event_type == "NOTIFICATION_FAILED":
+            return []
+        if event_type not in self.config.notifications.enabled_events:
+            return []
+        return sorted(self._providers)
+
+    async def _outbox_loop(self) -> None:
+        while True:
+            try:
+                await self._outbox.drain_once()
+            except Exception:
+                log.exception("error while sending admin alerts")
+            await asyncio.sleep(self.outbox_interval)
+
+    def _notification_dead(self, delivery: dict[str, Any], error: str) -> None:
+        self.store.record_event(
+            {
+                "type": "NOTIFICATION_FAILED",
+                "dedupe_key": events.dedupe_key("NOTIFICATION_FAILED", delivery["id"]),
+                "payload": {"provider": delivery["provider"], "event_type": delivery["event_type"], "error": error},
+            }
+        )
 
     # ------------------------------------------------------------------
     # access control (spec section 6.1)
@@ -1371,7 +1425,23 @@ def main(argv: list[str] | None = None) -> int:
     except BrokerConfigError as exc:
         log.error("%s", exc)
         return 2
-    broker = Broker(config, gpus=_gpu_backend())
+    from gpu_run.notifications.telegram import telegram_from_env
+
+    from gpu_run.logsafety import protect_logs
+
+    telegram = config.notifications.telegram
+    protect_logs([os.environ.get(telegram.token_env, ""), os.environ.get(telegram.chat_id_env, "")])
+    provider, problem = telegram_from_env(
+        telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ, api_url=telegram.api_url
+    )
+    if problem:
+        log.warning("%s", problem)
+    broker = Broker(
+        config,
+        gpus=_gpu_backend(),
+        notification_providers={"telegram": provider} if provider else None,
+        secrets=[os.environ.get(telegram.token_env, ""), os.environ.get(telegram.chat_id_env, "")],
+    )
 
     async def _serve() -> None:
         loop = asyncio.get_running_loop()

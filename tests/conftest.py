@@ -106,7 +106,8 @@ def start_broker(broker_dir, fake_gpus):
     """Start a broker with one extra listener per test user (alice.sock, bob.sock, ...)."""
     running: list[ServiceThread] = []
 
-    def _start(gpus=None, pid_owner=None, policy=None, monitoring_interval=None, **scheduling) -> Broker:
+    def _start(gpus=None, pid_owner=None, policy=None, monitoring_interval=None,
+               notification_providers=None, outbox_interval=1.0, **scheduling) -> Broker:
         if policy is not None:
             (broker_dir / "policy.toml").write_text(policy)
         config = BrokerConfig(
@@ -125,6 +126,8 @@ def start_broker(broker_dir, fake_gpus):
             tick_interval=0.05,
             pid_owner=pid_owner or (lambda pid: None),
             lookup_identity=lookup_test_identity,
+            notification_providers=notification_providers,
+            outbox_interval=outbox_interval,
             extra_listeners=[(broker_dir / f"{name}.sock", ident) for name, ident in USERS.items()],
         )
         runner = ServiceThread(broker).start()

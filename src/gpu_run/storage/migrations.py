@@ -124,6 +124,14 @@ _SCHEMA_STEPS: tuple[tuple[int, Sequence[str]], ...] = (
             "CREATE INDEX metric_samples_job_time ON metric_samples (job_id, sampled_at)",
         ),
     ),
+    (
+        5,
+        (
+            # One delivery per event and provider; and the outbox's work queue.
+            "CREATE UNIQUE INDEX notification_deliveries_once ON notification_deliveries (event_id, provider)",
+            "CREATE INDEX notification_deliveries_due ON notification_deliveries (state, next_attempt_at)",
+        ),
+    ),
 )
 
 SCHEMA_VERSION = len(_SCHEMA_STEPS)
