@@ -15,7 +15,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from gpu_run.monitoring.gpu import GpuInfo
 from gpu_run.storage import database, migrations
@@ -172,6 +172,9 @@ class BrokerStore:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        # Set by the broker: validates and redacts each event and returns the
+        # providers to notify, queued in the same transaction as the event.
+        self.event_hook: Callable[[str, dict[str, Any]], tuple[dict[str, Any], list[str]]] | None = None
 
     @classmethod
     @contextlib.contextmanager
@@ -475,7 +478,11 @@ class BrokerStore:
         """Insert an audit event inside the caller's transaction."""
         if event is None:
             return
-        self._conn.execute(
+        payload = dict(event.get("payload") or {})
+        providers: list[str] = []
+        if self.event_hook is not None:
+            payload, providers = self.event_hook(event["type"], payload)
+        cursor = self._conn.execute(
             """
             INSERT INTO audit_events (occurred_at, event_type, actor_uid, actor_username,
                 lease_id, payload_json, dedupe_key)
@@ -487,10 +494,15 @@ class BrokerStore:
                 event.get("actor_uid"),
                 event.get("actor_username"),
                 event.get("lease_id"),
-                _dumps(dict(event.get("payload") or {})),
+                _dumps(payload),
                 event["dedupe_key"],
             ),
         )
+        for provider in providers:
+            self._conn.execute(
+                "INSERT INTO notification_deliveries (event_id, provider, state) VALUES (?, ?, 'PENDING')",
+                (cursor.lastrowid, provider),
+            )
 
 
 def _row(cursor: sqlite3.Cursor, row: Sequence[Any]) -> dict[str, Any]:

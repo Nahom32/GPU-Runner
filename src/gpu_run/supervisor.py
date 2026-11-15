@@ -73,6 +73,7 @@ from gpu_run.protocol import (
     encode,
 )
 from gpu_run import recovery
+from gpu_run.events import models as events
 from gpu_run.storage.repositories import Repository
 from gpu_run.wrapper import RESULT_FILENAME, read_exit_result, wrapper_command
 
@@ -146,6 +147,10 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _seconds_since(timestamp: str) -> float:
+    return max((datetime.now(timezone.utc) - datetime.fromisoformat(timestamp)).total_seconds(), 0.0)
+
+
 class Supervisor:
     """Owns one user's jobs and serves the CLI over a Unix-domain socket."""
 
@@ -172,6 +177,7 @@ class Supervisor:
         self.poll_interval = poll_interval
         self.rotate_interval = rotate_interval
         self._sampler = ProcessTreeSampler()
+        self._granting_now: str | None = None
         self._next_sample = 0.0
         self._next_prune = 0.0
         self._db_options = {} if db_busy_timeout_ms is None else {"busy_timeout_ms": db_busy_timeout_ms}
@@ -211,6 +217,7 @@ class Supervisor:
         self._repo = self._stack.enter_context(
             Repository.open(self.config.database_path(), **self._db_options)
         )
+        self._repo.event_hook = self._on_event
         await self._recover()
         await self._listen(socket_path)
         await self.broker.start()
@@ -357,6 +364,14 @@ class Supervisor:
 
     def _redact(self, text: str) -> str:
         return redact(text, self._secrets)
+
+    def _on_event(self, event_type: str, payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """Validate and redact an event as it is written; return the providers to notify."""
+        events.check(event_type, payload)
+        return events.redact_payload(payload, self._secrets), self._providers_for(event_type, payload)
+
+    def _providers_for(self, event_type: str, payload: dict[str, Any]) -> list[str]:
+        return []
 
     # ------------------------------------------------------------------
     # request handlers
@@ -596,7 +611,11 @@ class Supervisor:
         )
         try:
             # A grant that fits right away arrives through _on_grant before this returns.
-            await self.broker.request(job_id, **self._request_spec(job))
+            self._granting_now = job_id
+            try:
+                await self.broker.request(job_id, **self._request_spec(job))
+            finally:
+                self._granting_now = None
         except LeaseDenied as exc:
             self._end(
                 job_id,
@@ -776,6 +795,11 @@ class Supervisor:
                 "started_at": _utc_now(),
                 "scope_unit": scope_unit,
             },
+            event_payload={
+                # A job "waited" if its lease was not granted during its own submit.
+                "waited": job_id != self._granting_now and job["queued_at"] is not None,
+                **({"waited_seconds": _seconds_since(job["queued_at"])} if job["queued_at"] else {}),
+            },
         )
         self._watches[job_id] = _Watch(
             job_id,
@@ -790,8 +814,9 @@ class Supervisor:
                 self.repo.insert_event(
                     job_id,
                     "LIMITS_NOT_ENFORCED",
-                    dedupe_key=f"{job_id}:LIMITS_NOT_ENFORCED",
-                    payload={"limits": unenforced, "reason": self.scopes.reason},
+                    dedupe_key=events.dedupe_key("LIMITS_NOT_ENFORCED", job_id),
+                    payload={"job_id": job_id, "name": job["name"], "limits": unenforced,
+                             "reason": self.scopes.reason},
                 )
 
     def _load_env(self, job_id: str) -> dict[str, str]:
@@ -1079,6 +1104,10 @@ class Supervisor:
             },
             reason={"end_reason": reason.value, **({"message": message} if message else {})},
             event=_EVENT_FOR_REASON.get(reason),
+            event_payload={
+                **({"message": message} if message else {}),
+                **({"runtime_seconds": _seconds_since(job["started_at"])} if job["started_at"] else {}),
+            },
         )
         watch = self._watches.pop(job_id, None)
         if watch is not None:
@@ -1099,6 +1128,7 @@ class Supervisor:
         updates: dict[str, Any] | None = None,
         reason: dict[str, Any] | None = None,
         event: str | None = None,
+        event_payload: dict[str, Any] | None = None,
     ) -> None:
         """Validate and record one transition with its event, atomically."""
         job = self.repo.get_job(job_id)
@@ -1106,13 +1136,20 @@ class Supervisor:
         event_type = event or _EVENT_FOR_STATE.get(to_state)
         event_record = None
         if event_type is not None:
-            payload = {"name": job["name"], "state": to_state.value}
-            for key in ("exit_code", "term_signal", "end_reason"):
+            payload: dict[str, Any] = {
+                "job_id": job_id,
+                "name": job["name"],
+                "state": to_state.value,
+                "server": self.config.server.name,
+                "gpus": job["gpus_requested"],
+            }
+            for key in ("exit_code", "term_signal", "end_reason", "gpu_uuids"):
                 if updates and updates.get(key) is not None:
                     payload[key] = updates[key]
+            payload.update(event_payload or {})
             event_record = {
                 "type": event_type,
-                "dedupe_key": f"{job_id}:{event_type}",
+                "dedupe_key": events.dedupe_key(event_type, job_id),
                 "payload": payload,
             }
         self.repo.transition(

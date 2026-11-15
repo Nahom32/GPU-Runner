@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterable
 
 from gpu_run.broker import identity as identity_module
 from gpu_run.broker import enforcement, policing
+from gpu_run.events import models as events
 from gpu_run.broker.config import BrokerConfig, BrokerConfigError, load_broker_config
 from gpu_run.broker.policy import DEFAULT_POLICY, Policy, PolicyError, load_policy
 from gpu_run.broker.resolution import EffectiveLimits, resolve
@@ -107,6 +108,7 @@ class Broker:
         self._extra_listeners = list(extra_listeners)
         self._resolve_identity = resolve_identity
         self._lookup_identity = lookup_identity
+        self._secrets: set[str] = set()
         self.policy: Policy = DEFAULT_POLICY
         self.policy_hash: str | None = None
         self._pid_owner = pid_owner or _pid_owner
@@ -150,6 +152,7 @@ class Broker:
         for path, _ in self._extra_listeners:
             self._claim_socket(Path(path))
         self._store = self._stack.enter_context(BrokerStore.open(self.config.database_path()))
+        self._store.event_hook = self._on_event
         self._load_initial_policy()
         self._sync_inventory()
         self._recover()
@@ -417,6 +420,14 @@ class Broker:
             "held_gpus": sum(len(lease["gpu_uuids"]) for lease in live if lease["state"] != "QUEUED"),
             "queued_requests": sum(1 for lease in live if lease["state"] == "QUEUED"),
         }
+
+    def _on_event(self, event_type: str, payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """Validate and redact each audit event as it is written; return the providers to notify."""
+        events.check(event_type, payload)
+        return events.redact_payload(payload, self._secrets), self._providers_for(event_type, payload)
+
+    def _providers_for(self, event_type: str, payload: dict[str, Any]) -> list[str]:
+        return []
 
     # ------------------------------------------------------------------
     # access control (spec section 6.1)
