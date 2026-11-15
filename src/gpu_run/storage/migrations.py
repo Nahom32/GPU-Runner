@@ -14,6 +14,7 @@ consistent.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -118,6 +119,21 @@ _SCHEMA_STEPS: tuple[tuple[int, Sequence[str]], ...] = (
 SCHEMA_VERSION = len(_SCHEMA_STEPS)
 
 
+@dataclass(frozen=True)
+class Schema:
+    """A versioned schema: ordered steps plus the table that records the version."""
+
+    tracking_table: str
+    steps: tuple[tuple[int, Sequence[str]], ...]
+
+    @property
+    def version(self) -> int:
+        return len(self.steps)
+
+
+SUPERVISOR_SCHEMA = Schema(_TRACKING_TABLE, _SCHEMA_STEPS)
+
+
 class MigrationError(Exception):
     """Raised when a migration cannot run safely (for example, the backup failed)."""
 
@@ -126,34 +142,35 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _ensure_tracking_table(conn: sqlite3.Connection) -> None:
+def _ensure_tracking_table(conn: sqlite3.Connection, table: str) -> None:
     """Create (or leave in place) the single-row version bookkeeping table."""
     conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {_TRACKING_TABLE} "
+        f"CREATE TABLE IF NOT EXISTS {table} "
         "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
     )
 
 
-def _tracking_table_exists(conn: sqlite3.Connection) -> bool:
+def _tracking_table_exists(conn: sqlite3.Connection, table: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (_TRACKING_TABLE,),
+        (table,),
     ).fetchone()
     return row is not None
 
 
-def current_version(conn: sqlite3.Connection) -> int:
+def current_version(conn: sqlite3.Connection, *, schema: Schema = SUPERVISOR_SCHEMA) -> int:
     """The schema version recorded in *conn* (0 for an empty database)."""
-    if not _tracking_table_exists(conn):
+    if not _tracking_table_exists(conn, schema.tracking_table):
         return 0
-    row = conn.execute(f"SELECT MAX(version) FROM {_TRACKING_TABLE}").fetchone()
+    row = conn.execute(f"SELECT MAX(version) FROM {schema.tracking_table}").fetchone()
     return int(row[0]) if row and row[0] is not None else 0
 
 
 def apply(
     conn: sqlite3.Connection,
     *,
-    target_version: int = SCHEMA_VERSION,
+    target_version: int | None = None,
+    schema: Schema = SUPERVISOR_SCHEMA,
     savepoint: str = "_gpu_run_migration",
 ) -> None:
     """Upgrade *conn* to *target_version* atomically and idempotently.
@@ -162,23 +179,26 @@ def apply(
     the savepoint and re-raises, leaving the schema and recorded version exactly
     as they were before the call.
     """
-    if not 0 < target_version <= SCHEMA_VERSION:
+    if target_version is None:
+        target_version = schema.version
+    if not 0 < target_version <= schema.version:
         raise MigrationError(f"unknown schema version {target_version}")
-    applied = current_version(conn)
+    applied = current_version(conn, schema=schema)
     if applied >= target_version:
         return
 
+    table = schema.tracking_table
     conn.execute(f"SAVEPOINT {savepoint}")
     try:
-        _ensure_tracking_table(conn)
-        for version, statements in _SCHEMA_STEPS:
+        _ensure_tracking_table(conn, table)
+        for version, statements in schema.steps:
             if version <= applied or version > target_version:
                 continue
             for statement in statements:
                 conn.execute(statement)
-        conn.execute(f"DELETE FROM {_TRACKING_TABLE}")
+        conn.execute(f"DELETE FROM {table}")
         conn.execute(
-            f"INSERT INTO {_TRACKING_TABLE} (version, applied_at) VALUES (?, ?)",
+            f"INSERT INTO {table} (version, applied_at) VALUES (?, ?)",
             (target_version, _utc_now()),
         )
         conn.execute(f"RELEASE {savepoint}")
@@ -216,6 +236,7 @@ def upgrade(
     *,
     backup_dir: str | Path,
     db_name: str,
+    schema: Schema = SUPERVISOR_SCHEMA,
 ) -> Path | None:
     """Back up an existing database, then migrate it to :data:`SCHEMA_VERSION`.
 
@@ -223,10 +244,10 @@ def upgrade(
     backup. Returns the backup path, or None when no backup was needed. If the
     backup fails, the migration does not run.
     """
-    applied = current_version(conn)
+    applied = current_version(conn, schema=schema)
     backup_path: Path | None = None
-    if 0 < applied < SCHEMA_VERSION:
+    if 0 < applied < schema.version:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         backup_path = backup(conn, Path(backup_dir) / f"{db_name}.v{applied}-{stamp}.bak")
-    apply(conn)
+    apply(conn, schema=schema)
     return backup_path
