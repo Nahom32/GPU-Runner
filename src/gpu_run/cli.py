@@ -327,6 +327,58 @@ def limits(ctx: typer.Context) -> None:
     typer.echo(f"Using now: {held} held, {queued}")
 
 
+@app.command()
+def metrics(
+    ctx: typer.Context,
+    job_id: str = typer.Argument(..., help="Job id or a unique prefix."),
+) -> None:
+    """Show a job's CPU and memory use and, for GPU jobs, its GPUs' utilization and memory."""
+    state: _State = ctx.obj
+    reply = _request(state, "metrics", {"job_id": job_id}).payload
+    job, samples = reply.job, reply.samples
+    typer.echo(f"Job {job.id} ({job.name}): {_state_line(job)}")
+    if samples:
+        latest = samples[-1]
+        peak_cpu = max(s.cpu_percent for s in samples)
+        peak_rss = max(s.rss_bytes for s in samples)
+        span = _seconds_between(samples[0].sampled_at, latest.sampled_at)
+        typer.echo(
+            f"CPU:  {latest.cpu_percent:.0f}% now, peak {peak_cpu:.0f}%   "
+            f"RAM: {latest.rss_bytes / 2**30:.1f} GiB now, peak {peak_rss / 2**30:.1f} GiB   "
+            f"processes: {latest.processes}"
+        )
+        typer.echo(f"      {len(samples)} sample(s) over {format_duration(span)}")
+    else:
+        typer.echo("CPU/RAM: no samples yet")
+
+    if job.gpus_requested and state.config.server.broker == "system":
+        try:
+            gpu_samples = BrokerViewClient(state.config.server.broker_socket).request(
+                "metrics", {"job_id": job.id}
+            ).payload.samples
+        except ClientError as exc:
+            typer.echo(f"GPUs: unavailable ({exc})")
+            return
+        by_gpu: dict[str, list] = {}
+        for sample in gpu_samples:
+            by_gpu.setdefault(sample.gpu_uuid, []).append(sample)
+        if not by_gpu:
+            typer.echo("GPUs: no samples yet")
+        for uuid, rows in sorted(by_gpu.items(), key=lambda item: (item[1][-1].gpu_index is None, item[1][-1].gpu_index)):
+            last = rows[-1]
+            utils = [r.utilization_percent for r in rows if r.utilization_percent is not None]
+            label = f"GPU {last.gpu_index}" if last.gpu_index is not None else uuid
+            parts = []
+            if last.utilization_percent is not None:
+                parts.append(f"util {last.utilization_percent:.0f}% (avg {sum(utils) / len(utils):.0f}%)")
+            parts.append(f"memory {_memory(last.memory_used, last.memory_total)}")
+            if last.power_watts is not None:
+                parts.append(f"{last.power_watts:.0f} W")
+            if last.temperature_c is not None:
+                parts.append(f"{last.temperature_c:.0f} °C")
+            typer.echo(f"{label}: {', '.join(parts)}  (whole-GPU readings; the lease is exclusive)")
+
+
 admin_app = typer.Typer(help="Lab admin commands (need membership in the admin group).", no_args_is_help=True)
 policy_app = typer.Typer(help="Work with policy files.", no_args_is_help=True)
 admin_app.add_typer(policy_app, name="policy")
@@ -597,6 +649,10 @@ def _runtime(job) -> str:
     start = datetime.fromisoformat(job.started_at)
     end = datetime.fromisoformat(job.finished_at) if job.finished_at else datetime.now(timezone.utc)
     return format_duration(max((end - start).total_seconds(), 0))
+
+
+def _seconds_between(start: str, end: str) -> float:
+    return max((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds(), 0)
 
 
 def _seconds_since(timestamp: str) -> float:

@@ -49,6 +49,7 @@ from gpu_run.lifecycle import (
     validate_transition,
 )
 from gpu_run.monitoring.gpu import discover_gpus
+from gpu_run.monitoring.system import ProcessTreeSampler
 from gpu_run.processes import (
     ProcessError,
     ScopeSupport,
@@ -170,6 +171,9 @@ class Supervisor:
         self.scopes = scope_support
         self.poll_interval = poll_interval
         self.rotate_interval = rotate_interval
+        self._sampler = ProcessTreeSampler()
+        self._next_sample = 0.0
+        self._next_prune = 0.0
         self._db_options = {} if db_busy_timeout_ms is None else {"busy_timeout_ms": db_busy_timeout_ms}
         self._next_rotation = 0.0
         self._secrets = collect_secrets(config, environ)
@@ -340,6 +344,7 @@ class Supervisor:
             "stop": lambda p: self._stop(p, kill=False),
             "kill": lambda p: self._stop(p, kill=True),
             "retry": self._retry,
+            "metrics": self._metrics,
         }
 
     async def _send(self, writer: asyncio.StreamWriter, msg_type: str, payload: dict[str, Any]) -> None:
@@ -922,6 +927,12 @@ class Supervisor:
                 self._check_watches()
             except Exception:
                 log.exception("error while checking job processes")
+            if time.monotonic() >= self._next_sample:
+                self._next_sample = time.monotonic() + self.config.monitor.interval_seconds
+                self._sample_jobs()
+            if time.monotonic() >= self._next_prune:
+                self._next_prune = time.monotonic() + 3600
+                self._prune_metrics()
             if time.monotonic() >= self._next_rotation:
                 self._next_rotation = time.monotonic() + self.rotate_interval
                 try:
@@ -929,6 +940,36 @@ class Supervisor:
                 except Exception:
                     log.exception("error while rotating job logs")
             await asyncio.sleep(self.poll_interval)
+
+    def _sample_jobs(self) -> None:
+        """Record each running job's process-tree CPU and memory. Failures never touch the job."""
+        now = _utc_now()
+        for watch in list(self._watches.values()):
+            try:
+                sample = self._sampler.sample(watch.pid)
+                if sample is not None:
+                    self.repo.add_metric_sample(
+                        watch.job_id,
+                        sampled_at=now,
+                        cpu_percent=sample.cpu_percent,
+                        rss_bytes=sample.rss_bytes,
+                        processes=sample.processes,
+                    )
+            except Exception as exc:
+                log.warning("could not sample job %s: %s", watch.job_id, exc)
+
+    def _prune_metrics(self) -> None:
+        cutoff = datetime.fromtimestamp(time.time() - self.config.monitor.retention_days * 86400, tz=timezone.utc)
+        try:
+            removed = self.repo.prune_metric_samples(cutoff.isoformat())
+            if removed:
+                log.info("pruned %d metric sample(s) older than %d days", removed, self.config.monitor.retention_days)
+        except sqlite3.Error as exc:
+            log.warning("could not prune metric samples: %s", exc)
+
+    def _metrics(self, p: Any) -> tuple[str, dict[str, Any]]:
+        job = self._resolve(p.job_id)
+        return "metrics", {"job": self._view(job), "samples": self.repo.metric_samples(job["id"], limit=p.limit)}
 
     def _rotate_logs(self) -> None:
         """Rotate the logs of running jobs that grew past the configured size."""
@@ -1039,7 +1080,9 @@ class Supervisor:
             reason={"end_reason": reason.value, **({"message": message} if message else {})},
             event=_EVENT_FOR_REASON.get(reason),
         )
-        self._watches.pop(job_id, None)
+        watch = self._watches.pop(job_id, None)
+        if watch is not None:
+            self._sampler.forget(watch.pid)
         if reason is EndReason.PREEMPTED and job["gpus_requested"] > 0:
             env = self._load_env(job_id)
             asyncio.get_running_loop().create_task(self._requeue_preempted(self.repo.get_job(job_id), env))

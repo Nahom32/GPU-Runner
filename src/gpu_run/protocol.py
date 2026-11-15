@@ -152,6 +152,13 @@ class RetryPayload(BaseModel):
     env: dict[str, str] = {}
 
 
+class MetricsRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    limit: int = Field(default=500, ge=1, le=10000)
+
+
 SUPERVISOR_REQUESTS = Registry(
     "supervisor requests",
     {
@@ -163,6 +170,7 @@ SUPERVISOR_REQUESTS = Registry(
         "stop": StopPayload,
         "kill": KillPayload,
         "retry": RetryPayload,
+        "metrics": MetricsRequestPayload,
     },
 )
 
@@ -244,6 +252,22 @@ class LogEndPayload(BaseModel):
     state: str
 
 
+class ProcessSampleView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sampled_at: str
+    cpu_percent: float
+    rss_bytes: int
+    processes: int
+
+
+class MetricsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job: JobView
+    samples: list[ProcessSampleView]
+
+
 SUPERVISOR_RESPONSES = Registry(
     "supervisor responses",
     {
@@ -253,6 +277,7 @@ SUPERVISOR_RESPONSES = Registry(
         "jobs": JobsPayload,
         "log_chunk": LogChunkPayload,
         "log_end": LogEndPayload,
+        "metrics": MetricsPayload,
     },
 )
 
@@ -474,6 +499,7 @@ BROKER_REQUESTS = Registry(
         "lease.reclaim": LeaseReclaimPayload,
         "lease.heartbeat": LeaseHeartbeatPayload,
         "job.limits": JobLimitsRequestPayload,
+        "metrics": MetricsRequestPayload,
         "gpus": EmptyPayload,
         "queue": EmptyPayload,
         "limits": EmptyPayload,
@@ -661,6 +687,25 @@ class LimitsViewPayload(BaseModel):
     queued_requests: int
 
 
+class GpuSampleView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gpu_uuid: str
+    gpu_index: int | None = None
+    sampled_at: str
+    utilization_percent: float | None = None
+    memory_used: int | None = None
+    memory_total: int | None = None
+    temperature_c: float | None = None
+    power_watts: float | None = None
+
+
+class GpuMetricsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    samples: list[GpuSampleView]
+
+
 BROKER_RESPONSES = Registry(
     "broker responses",
     {
@@ -678,6 +723,7 @@ BROKER_RESPONSES = Registry(
         "queue.view": QueueViewPayload,
         "limits.view": LimitsViewPayload,
         "job.limits": JobLimitsPayload,
+        "gpu.metrics": GpuMetricsPayload,
         "admin.ok": AdminOkPayload,
         "admin.reload.result": ReloadResultPayload,
         "admin.status.view": AdminStatusPayload,

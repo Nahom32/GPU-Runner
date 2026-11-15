@@ -114,6 +114,16 @@ _SCHEMA_STEPS: tuple[tuple[int, Sequence[str]], ...] = (
             "CREATE INDEX jobs_state ON jobs (state)",
         ),
     ),
+    (
+        4,
+        (
+            # Process-tree metrics (spec section 5.9).
+            "ALTER TABLE metric_samples ADD COLUMN cpu_percent REAL",
+            "ALTER TABLE metric_samples ADD COLUMN rss_bytes INTEGER",
+            "ALTER TABLE metric_samples ADD COLUMN processes INTEGER",
+            "CREATE INDEX metric_samples_job_time ON metric_samples (job_id, sampled_at)",
+        ),
+    ),
 )
 
 SCHEMA_VERSION = len(_SCHEMA_STEPS)

@@ -386,6 +386,41 @@ class BrokerStore:
         ]
         return lease
 
+    # ---- GPU samples ----
+
+    def add_gpu_samples(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        with self._conn:
+            self._conn.executemany(
+                "INSERT INTO gpu_samples (gpu_uuid, sampled_at, lease_id, utilization_percent, memory_used, "
+                "memory_total, temperature_c, power_watts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (r["gpu_uuid"], r["sampled_at"], r.get("lease_id"), r.get("utilization_percent"),
+                     r.get("memory_used"), r.get("memory_total"), r.get("temperature_c"), r.get("power_watts"))
+                    for r in rows
+                ],
+            )
+
+    def gpu_samples_for_job(self, job_ref: str, *, limit: int = 2000) -> list[dict[str, Any]]:
+        """Samples taken while any of the job's leases held the GPU, oldest first."""
+        cursor = self._conn.execute(
+            "SELECT * FROM ("
+            "  SELECT s.*, g.gpu_index FROM gpu_samples s"
+            "  JOIN leases l ON l.id = s.lease_id"
+            "  LEFT JOIN gpus g ON g.uuid = s.gpu_uuid"
+            "  WHERE l.job_ref = ? ORDER BY s.sampled_at DESC, s.id DESC LIMIT ?"
+            ") ORDER BY sampled_at, id",
+            (job_ref, limit),
+        )
+        return [_row(cursor, row) for row in cursor.fetchall()]
+
+    def leases_for_job(self, job_ref: str) -> list[dict[str, Any]]:
+        cursor = self._conn.execute("SELECT * FROM leases WHERE job_ref = ? ORDER BY requested_at", (job_ref,))
+        return [self._lease(cursor, row) for row in cursor.fetchall()]
+
+    def prune_gpu_samples(self, before: str) -> int:
+        with self._conn:
+            return self._conn.execute("DELETE FROM gpu_samples WHERE sampled_at < ?", (before,)).rowcount
+
     # ---- policy versions ----
 
     def record_policy_version(self, *, hash: str, path: str, accepted: bool, loaded_by: str | None,
