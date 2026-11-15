@@ -23,10 +23,24 @@ from gpu_run.broker.server import Broker
 from gpu_run.monitoring.fake import FakeGpus
 from support import TEST_GPUS, BrokerLink, ServiceThread, SupervisorThread, kill_recorded_jobs
 
+from gpu_run.broker import identity as identity_module
+
+
+def lookup_test_identity(uid: int) -> Identity:
+    """Test users by uid (groups can be changed by editing USERS); real users otherwise."""
+    for ident in USERS.values():
+        if ident.uid == uid:
+            return ident
+    return identity_module.resolve(uid)
+
+
 USERS = {
     "alice": Identity(uid=50001, username="alice", groups=frozenset({"gpu-users", "nlp-lab"})),
     "bob": Identity(uid=50002, username="bob", groups=frozenset({"gpu-users", "vision-lab"})),
     "carol": Identity(uid=50003, username="carol", groups=frozenset({"gpu-users"})),
+    "dave": Identity(uid=50004, username="dave", groups=frozenset({"gpu-users", "nlp-lab"})),
+    "mallory": Identity(uid=50005, username="mallory", groups=frozenset()),
+    "root-admin": Identity(uid=50006, username="root-admin", groups=frozenset({"gpu-users", "gpu-admins"})),
 }
 
 
@@ -92,12 +106,15 @@ def start_broker(broker_dir, fake_gpus):
     """Start a broker with one extra listener per test user (alice.sock, bob.sock, ...)."""
     running: list[ServiceThread] = []
 
-    def _start(gpus=None, pid_owner=None, **scheduling) -> Broker:
+    def _start(gpus=None, pid_owner=None, policy=None, **scheduling) -> Broker:
+        if policy is not None:
+            (broker_dir / "policy.toml").write_text(policy)
         config = BrokerConfig(
             broker=BrokerSection(
                 socket_path=str(broker_dir / "broker.sock"),
                 state_dir=str(broker_dir),
                 socket_group="",
+                policy_path=str(broker_dir / "policy.toml"),
             ),
             scheduling=SchedulingSection(**scheduling),
         )
@@ -106,6 +123,7 @@ def start_broker(broker_dir, fake_gpus):
             gpus=gpus or fake_gpus,
             tick_interval=0.05,
             pid_owner=pid_owner or (lambda pid: None),
+            lookup_identity=lookup_test_identity,
             extra_listeners=[(broker_dir / f"{name}.sock", ident) for name, ident in USERS.items()],
         )
         runner = ServiceThread(broker).start()

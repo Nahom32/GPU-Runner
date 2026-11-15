@@ -115,3 +115,47 @@ def test_property_no_double_booking_and_no_lost_requests():
             assert result.grants, "requests were stranded with every GPU free"
             granted = {g.lease_id for g in result.grants}
             queue = [r for r in queue if r.lease_id not in granted]
+
+
+# ---- policy inputs: caps, allowed GPUs, reservations (milestone 3) ----
+
+from gpu_run.broker.scheduler import Cap  # noqa: E402
+
+
+def _capped(lease_id, gpus=1, *, at=0.0, caps=(), allowed=None, restricted=None):
+    return Pending(lease_id, gpus, None, at, True, caps=tuple(caps), allowed=allowed, restricted=restricted)
+
+
+def test_personal_cap_holds_a_request_back():
+    cap = Cap("user:1", 1, "alice already holds {used} of {limit} GPU(s) (defaults)")
+    result = schedule([_capped("a", caps=[cap])], GPUS, set(), now=0, reserve_after=HOUR, usage={"user:1": 1})
+    assert result.grants == []
+    assert result.waiting["a"] == "waiting: alice already holds 1 of 1 GPU(s) (defaults)"
+
+
+def test_caps_count_grants_made_in_the_same_pass():
+    cap = Cap("group:nlp", 2, "group nlp already holds {used} of {limit} GPU(s)")
+    queue = [_capped("a", at=1, caps=[cap]), _capped("b", at=2, caps=[cap]), _capped("c", at=3, caps=[cap])]
+    result = schedule(queue, GPUS, set(), now=10, reserve_after=HOUR, usage={})
+    assert [g.lease_id for g in result.grants] == ["a", "b"]
+    assert "2 of 2" in result.waiting["c"]
+
+
+def test_only_allowed_gpus_are_granted():
+    result = schedule([_capped("a", allowed=frozenset({"G2", "G3"}))], GPUS, {"G2"}, now=0, reserve_after=HOUR)
+    assert [g.gpu_uuids for g in result.grants] == [("G3",)]
+    waiting = schedule([_capped("b", 2, allowed=frozenset({"G2", "G3"}))], GPUS, {"G2"}, now=0, reserve_after=HOUR)
+    assert waiting.grants == [] and "2 GPUs" in waiting.waiting["b"]
+
+
+def test_restriction_note_explains_the_wait():
+    request = _capped("a", 4, allowed=frozenset({"G1", "G2", "G3"}), restricted="GPU 0 reserved for vision-lab")
+    result = schedule([request], GPUS, set(), now=0, reserve_after=HOUR)
+    assert result.waiting["a"] == "waiting for 4 GPUs; GPU 0 reserved for vision-lab"
+
+
+def test_a_capped_request_does_not_reserve_gpus_it_cannot_use():
+    cap = Cap("user:1", 1, "alice already holds {used} of {limit} GPU(s)")
+    queue = [_capped("old", caps=[cap], at=0), _capped("new", at=7 * HOUR)]
+    result = schedule(queue, GPUS, set(), now=8 * HOUR, reserve_after=6 * HOUR, usage={"user:1": 1})
+    assert [g.lease_id for g in result.grants] == ["new"]

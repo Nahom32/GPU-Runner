@@ -62,7 +62,12 @@ class _Callbacks:
         self._on_stop: StopCallback | None = None
         self._on_replaced: GrantCallback | None = None
         self._on_lost: LostCallback | None = None
+        self._on_denied: LostCallback | None = None
         self._sync_source: SyncSource | None = None
+
+    def set_denied_callback(self, callback: LostCallback) -> None:
+        """Called with (job_id, reason) when the broker refuses a queued job."""
+        self._on_denied = callback
 
     def set_grant_callback(self, callback: GrantCallback) -> None:
         self._on_grant = callback
@@ -103,7 +108,8 @@ class LocalBackend(_Callbacks):
         self.local.check(gpus=gpus, gpu_ids=gpu_ids)
 
     async def request(self, job_id: str, *, job_name: str = "", gpus: int,
-                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None) -> None:
+                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None,
+                      preempted_from: str | None = None) -> None:
         self.local.request(job_id, gpus=gpus, gpu_ids=gpu_ids, walltime_seconds=walltime_seconds)
 
     def cancel(self, job_id: str) -> None:
@@ -271,6 +277,10 @@ class RemoteBackend(_Callbacks):
         elif message.type == "job.stop":
             if self._on_stop is not None:
                 self._on_stop(p.job_id, p.reason)
+        elif message.type == "lease.denied":
+            self._positions.pop(p.job_id, None)
+            if self._on_denied is not None:
+                self._on_denied(p.job_id, p.reason)
         elif message.type == "error":
             log.warning("GPU broker reported: %s", p.message)
 
@@ -299,6 +309,8 @@ class RemoteBackend(_Callbacks):
                 await self.request(**spec)
             except LeaseDenied as exc:
                 log.warning("broker denied queued job %s: %s", spec.get("job_id"), exc)
+                if self._on_denied is not None:
+                    self._on_denied(spec["job_id"], str(exc))
 
     async def _reclaim_one(self, job_id: str, lease_id: str, uuids: tuple[str, ...]) -> None:
         reply = await self._call("lease.reclaim", {"job_id": job_id, "lease_id": lease_id, "gpu_uuids": list(uuids)})
@@ -330,11 +342,12 @@ class RemoteBackend(_Callbacks):
             return
 
     async def request(self, job_id: str, *, job_name: str = "", gpus: int,
-                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None) -> None:
+                      gpu_ids: list[int] | None = None, walltime_seconds: float | None = None,
+                      preempted_from: str | None = None) -> None:
         if not self._ready:
             return  # requested again by _resync once connected
         payload = {"job_id": job_id, "job_name": job_name, "gpus": gpus, "gpu_ids": gpu_ids,
-                   "walltime_seconds": walltime_seconds}
+                   "walltime_seconds": walltime_seconds, "preempted_from": preempted_from}
         try:
             reply = await self._call("lease.request", payload)
         except BrokerUnavailable:
@@ -342,6 +355,11 @@ class RemoteBackend(_Callbacks):
         except _BrokerError as exc:
             if exc.code in ("request_denied", "queue_limit"):
                 raise LeaseDenied(exc.message) from exc
+            if exc.code == "admin_kill":
+                # An admin cancelled this job while we were away.
+                if self._on_stop is not None:
+                    self._on_stop(job_id, "admin_kill")
+                return
             log.warning("GPU broker refused job %s: %s", job_id, exc.message)
             return
         if reply.type == "lease.granted":

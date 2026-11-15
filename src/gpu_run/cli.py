@@ -300,6 +300,156 @@ def queue(ctx: typer.Context) -> None:
 
 
 @app.command()
+def limits(ctx: typer.Context) -> None:
+    """Show your effective limits on this server and the policy rule behind each one."""
+    view = _broker_request(ctx.obj, "limits").payload
+    groups = ", ".join(view.groups) or "none"
+    typer.echo(f"Limits for {view.username} (groups: {groups})" + (" [admin]" if view.is_admin else ""))
+    _print_table(("LIMIT", "VALUE", "SOURCE"), [(item.name, item.value, item.source) for item in view.limits])
+    if view.group_caps:
+        typer.echo("")
+        typer.echo("Group caps:")
+        for cap in view.group_caps:
+            typer.echo(f"  {cap.name}: {cap.value} ({cap.source})")
+    typer.echo("")
+    held = f"{view.held_gpus} GPU" + ("" if view.held_gpus == 1 else "s")
+    queued = f"{view.queued_requests} queued request" + ("" if view.queued_requests == 1 else "s")
+    typer.echo(f"Using now: {held} held, {queued}")
+
+
+admin_app = typer.Typer(help="Lab admin commands (need membership in the admin group).", no_args_is_help=True)
+policy_app = typer.Typer(help="Work with policy files.", no_args_is_help=True)
+admin_app.add_typer(policy_app, name="policy")
+app.add_typer(admin_app, name="admin")
+
+
+@admin_app.command("status")
+def admin_status(ctx: typer.Context) -> None:
+    """Everything at once: policy, connected users, GPUs, leases, and the queue."""
+    status = _broker_request(ctx.obj, "admin.status").payload
+    if status.policy_hash:
+        typer.echo(f"Policy: {status.policy_path} (sha256 {status.policy_hash[:12]})")
+    else:
+        typer.echo(f"Policy: none at {status.policy_path} (no limits apply)")
+    typer.echo(f"Supervisors connected: {', '.join(status.connected_users) or 'none'}")
+    typer.echo("")
+    rows = [
+        (str(g.index), g.state + (" (drain pending)" if g.drained and g.state != "drained" else ""),
+         g.holder or "-", _truncate(g.job_name or "-", 24))
+        for g in status.gpus
+    ]
+    if rows:
+        _print_table(("GPU", "STATE", "HOLDER", "JOB"), rows)
+    typer.echo("")
+    if status.leases:
+        _print_table(
+            ("LEASE", "USER", "JOB", "GPUS", "STATE", "HELD"),
+            [
+                (
+                    lease.lease_id[:12],
+                    lease.username,
+                    _truncate(lease.job_name or lease.job_id[:12], 24),
+                    str(len(lease.gpu_uuids)),
+                    lease.state + (f" ({lease.pending_reason.replace('_', ' ')})" if lease.pending_reason else ""),
+                    format_duration(_seconds_since(lease.granted_at)) if lease.granted_at else "-",
+                )
+                for lease in status.leases
+            ],
+        )
+    else:
+        typer.echo("No GPUs are leased.")
+    typer.echo("")
+    if status.queue:
+        typer.echo("Queue:")
+        for request in status.queue:
+            typer.echo(f"  {request.position}. {request.username}  {_truncate(request.job_name, 24)}  "
+                       f"{_gpu_count(request.gpus)}  ({request.reason})")
+    else:
+        typer.echo("Queue: empty")
+
+
+@policy_app.command("check")
+def policy_check(path: Path = typer.Argument(..., help="Policy file to validate.", show_default=False)) -> None:
+    """Validate a policy file offline (GPU names are checked against the host on reload)."""
+    from gpu_run.broker.policy import PolicyError, load_policy
+
+    try:
+        policy, digest = load_policy(path)
+    except PolicyError as exc:
+        _fail(str(exc), EXIT_REFUSED)
+    parts = [
+        f"{len(policy.groups)} group" + ("" if len(policy.groups) == 1 else "s"),
+        f"{len(policy.users)} user" + ("" if len(policy.users) == 1 else "s"),
+        f"{len(policy.reservations)} reservation" + ("" if len(policy.reservations) == 1 else "s"),
+    ]
+    typer.echo(f"{path} is valid: {', '.join(parts)} (sha256 {digest[:12]})")
+
+
+@admin_app.command("reload")
+def admin_reload(ctx: typer.Context) -> None:
+    """Apply the policy file now. An invalid file is rejected and the old policy stays."""
+    result = _broker_request(ctx.obj, "admin.reload").payload
+    if not result.accepted:
+        _fail(f"the new policy was rejected and the broker kept the previous policy:\n{result.error}", EXIT_REFUSED)
+    typer.echo(f"Policy applied (sha256 {result.hash[:12]}).")
+
+
+@admin_app.command("drain")
+def admin_drain(ctx: typer.Context, gpu: str = typer.Argument(..., help="GPU index or UUID.")) -> None:
+    """Stop granting a GPU (for maintenance). A lease already on it runs until it ends."""
+    typer.echo(_broker_request(ctx.obj, "admin.drain", {"gpu": gpu}).payload.message)
+
+
+@admin_app.command("undrain")
+def admin_undrain(ctx: typer.Context, gpu: str = typer.Argument(..., help="GPU index or UUID.")) -> None:
+    """Make a drained GPU available again."""
+    typer.echo(_broker_request(ctx.obj, "admin.undrain", {"gpu": gpu}).payload.message)
+
+
+@admin_app.command("kill")
+def admin_kill(ctx: typer.Context, job_id: str = typer.Argument(..., help="The job's full id.")) -> None:
+    """Stop any user's GPU job (a queued one is cancelled)."""
+    typer.echo(_broker_request(ctx.obj, "admin.kill", {"job_id": job_id}).payload.message)
+
+
+@admin_app.command("preempt")
+def admin_preempt(ctx: typer.Context, job_id: str = typer.Argument(..., help="The job's full id.")) -> None:
+    """Stop a running GPU job and queue a linked copy behind the requests already waiting."""
+    typer.echo(_broker_request(ctx.obj, "admin.preempt", {"job_id": job_id}).payload.message)
+
+
+@admin_app.command("audit")
+def admin_audit(
+    ctx: typer.Context,
+    since: Optional[str] = _opt("--since", help="Only events this recent, like 7d or 12h."),
+    limit: int = typer.Option(200, "--limit", min=1, max=5000, help="At most this many events (the most recent)."),
+) -> None:
+    """Who did what: admin actions, policy changes, denials, and lease changes."""
+    payload: dict[str, Any] = {"limit": limit}
+    if since is not None:
+        try:
+            payload["since_seconds"] = parse_duration(since)
+        except DurationError as exc:
+            _fail(f"--since: {exc}", EXIT_USAGE)
+    events = _broker_request(ctx.obj, "admin.audit", payload).payload.events
+    if not events:
+        typer.echo("No events.")
+        return
+    _print_table(
+        ("TIME", "ACTOR", "EVENT", "DETAILS"),
+        [
+            (
+                _local_time(event.occurred_at),
+                event.actor or "-",
+                event.event_type,
+                _truncate(" ".join(f"{k}={v}" for k, v in sorted(event.payload.items()) if v not in (None, "", [])), 80),
+            )
+            for event in events
+        ],
+    )
+
+
+@app.command()
 def supervisor(ctx: typer.Context) -> None:
     """Run the supervisor in the foreground (normally a systemd user service)."""
     import logging
@@ -323,7 +473,7 @@ def _request(state: _State, msg_type: str, payload: dict[str, Any] | None = None
         _client_failure(exc)
 
 
-def _broker_request(state: _State, msg_type: str):
+def _broker_request(state: _State, msg_type: str, payload: dict[str, Any] | None = None):
     if state.config.server.broker == "local":
         _fail(
             "this supervisor is in local mode (server.broker = \"local\"), "
@@ -332,7 +482,7 @@ def _broker_request(state: _State, msg_type: str):
         )
     client = BrokerViewClient(state.config.server.broker_socket)
     try:
-        return client.request(msg_type, {})
+        return client.request(msg_type, payload or {})
     except SupervisorUnavailable as exc:
         _fail(
             f"{exc}\nAsk your admin whether the broker is running (`systemctl status gpu-broker`).",

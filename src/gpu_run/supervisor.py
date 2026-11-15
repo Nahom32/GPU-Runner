@@ -161,6 +161,7 @@ class Supervisor:
         self.broker.set_replaced_callback(self._on_lease_replaced)
         self.broker.set_lost_callback(self._on_lease_lost)
         self.broker.set_sync_source(self._queued_requests)
+        self.broker.set_denied_callback(self._on_lease_denied)
 
     # ------------------------------------------------------------------
     # lifecycle of the supervisor itself
@@ -593,12 +594,37 @@ class Supervisor:
 
     def _request_spec(self, job: dict[str, Any]) -> dict[str, Any]:
         limits = job["limits"] or {}
-        return {
+        spec = {
             "job_name": job["name"],
             "gpus": job["gpus_requested"],
             "gpu_ids": job["gpu_ids_requested"],
             "walltime_seconds": limits.get("walltime_seconds"),
         }
+        parent = self.repo.get_job(job["parent_job_id"]) if job["parent_job_id"] else None
+        if parent is not None and parent["end_reason"] == EndReason.PREEMPTED:
+            spec["preempted_from"] = parent["id"]
+        return spec
+
+    async def _requeue_preempted(self, original: dict[str, Any], env: dict[str, str]) -> None:
+        """Queue a linked copy of a preempted job, with the environment it had."""
+        try:
+            requested = original["limits"] or {}
+            job_id = self._create_job(
+                name=original["name"],
+                argv=original["argv"],
+                uses_shell=original["uses_shell"],
+                cwd=original["cwd"],
+                gpus=original["gpus_requested"],
+                gpu_ids=original["gpu_ids_requested"],
+                limits={key: requested[key] for key in ("walltime_seconds",) if key in requested},
+                env_allowlist=original["env_allowlist"] or [],
+                env=env,
+                parent_job_id=original["id"],
+            )
+            await self._enqueue_new(job_id)
+            log.info("queued job %s as the copy of preempted job %s", job_id, original["id"])
+        except Exception:
+            log.exception("could not queue a copy of preempted job %s", original["id"])
 
     def _queued_requests(self) -> list[dict[str, Any]]:
         """Lease requests for every queued job, in queue order (re-sent after a broker reconnect)."""
@@ -623,6 +649,16 @@ class Supervisor:
         """The broker re-granted a running job's GPUs under a new lease id."""
         with contextlib.suppress(Exception):
             self.repo.update_job(lease.job_id, lease_id=lease.lease_id, gpu_uuids=list(lease.gpu_uuids))
+
+    def _on_lease_denied(self, job_id: str, reason: str) -> None:
+        """The broker refused a queued job (for example, after a policy change)."""
+        try:
+            job = self.repo.get_job(job_id)
+            if job is not None and job["state"] == JobState.QUEUED:
+                self._end(job_id, reason=EndReason.REQUEST_DENIED, exit_code=None, term_signal=None, message=reason)
+                log.info("job %s was denied by the broker: %s", job_id, reason)
+        except Exception:
+            log.exception("could not record the denial of job %s", job_id)
 
     def _on_lease_lost(self, job_id: str, reason: str) -> None:
         log.error("job %s keeps running, but its GPU lease was lost: %s", job_id, reason)
@@ -910,6 +946,9 @@ class Supervisor:
             event=_EVENT_FOR_REASON.get(reason),
         )
         self._watches.pop(job_id, None)
+        if reason is EndReason.PREEMPTED and job["gpus_requested"] > 0:
+            env = self._load_env(job_id)
+            asyncio.get_running_loop().create_task(self._requeue_preempted(self.repo.get_job(job_id), env))
         with contextlib.suppress(OSError):
             (self.config.jobs_dir() / job_id / ENV_FILENAME).unlink()
         if job["lease_id"]:

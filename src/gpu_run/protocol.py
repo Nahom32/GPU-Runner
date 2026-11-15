@@ -404,6 +404,7 @@ class LeaseRequestPayload(BaseModel):
     gpus: int = Field(ge=1)
     gpu_ids: list[int] | None = None
     walltime_seconds: float | None = Field(default=None, gt=0)
+    preempted_from: str | None = None  # the preempted job this request replaces
 
 
 class JobRefPayload(BaseModel):
@@ -436,6 +437,19 @@ class EmptyPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class GpuRefPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gpu: str  # an index ("0") or a UUID
+
+
+class AuditRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    since_seconds: float | None = Field(default=None, gt=0)
+    limit: int = Field(default=200, ge=1, le=5000)
+
+
 BROKER_REQUESTS = Registry(
     "broker requests",
     {
@@ -448,6 +462,14 @@ BROKER_REQUESTS = Registry(
         "lease.heartbeat": LeaseHeartbeatPayload,
         "gpus": EmptyPayload,
         "queue": EmptyPayload,
+        "limits": EmptyPayload,
+        "admin.status": EmptyPayload,
+        "admin.reload": EmptyPayload,
+        "admin.drain": GpuRefPayload,
+        "admin.undrain": GpuRefPayload,
+        "admin.kill": JobRefPayload,
+        "admin.preempt": JobRefPayload,
+        "admin.audit": AuditRequestPayload,
     },
 )
 
@@ -483,6 +505,13 @@ class LeaseLostPayload(BaseModel):
 
     job_id: str
     lease_id: str
+    reason: str
+
+
+class LeaseDeniedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
     reason: str
 
 
@@ -543,6 +572,80 @@ class QueueViewPayload(BaseModel):
     requests: list[QueueView]
 
 
+class AdminOkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str
+
+
+class ReloadResultPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    accepted: bool
+    hash: str | None = None
+    error: str | None = None
+
+
+class LeaseView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: str
+    username: str
+    job_id: str
+    job_name: str
+    state: str
+    gpu_uuids: list[str]
+    granted_at: str | None = None
+    pending_reason: str | None = None
+
+
+class AdminStatusPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    policy_hash: str | None
+    policy_path: str
+    connected_users: list[str]
+    leases: list[LeaseView]
+    queue: list[QueueView]
+    gpus: list[GpuView]
+
+
+class AuditView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    occurred_at: str
+    event_type: str
+    actor: str | None = None
+    lease_id: str | None = None
+    payload: dict[str, Any] = {}
+
+
+class AuditViewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    events: list[AuditView]
+
+
+class LimitView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    value: str
+    source: str
+
+
+class LimitsViewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str
+    groups: list[str]
+    is_admin: bool
+    limits: list[LimitView]
+    group_caps: list[LimitView]
+    held_gpus: int
+    queued_requests: int
+
+
 BROKER_RESPONSES = Registry(
     "broker responses",
     {
@@ -553,9 +656,15 @@ BROKER_RESPONSES = Registry(
         "lease.granted": LeaseGrantedPayload,
         "lease.reclaimed": LeaseGrantedPayload,
         "lease.lost": LeaseLostPayload,
+        "lease.denied": LeaseDeniedPayload,
         "queue.positions": QueuePositionsPayload,
         "job.stop": JobStopPayload,
         "gpus.view": GpusViewPayload,
         "queue.view": QueueViewPayload,
+        "limits.view": LimitsViewPayload,
+        "admin.ok": AdminOkPayload,
+        "admin.reload.result": ReloadResultPayload,
+        "admin.status.view": AdminStatusPayload,
+        "admin.audit.view": AuditViewPayload,
     },
 )

@@ -27,6 +27,7 @@ class BrokerSection(BaseModel):
     socket_path: str = "/run/gpu-run/broker.sock"
     state_dir: str = "/var/lib/gpu-run"
     socket_group: str = "gpu-users"
+    policy_path: str = "/etc/gpu-run/policy.toml"
 
 
 class SchedulingSection(BaseModel):
