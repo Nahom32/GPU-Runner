@@ -97,3 +97,53 @@ def test_metric_attribution_is_constrained():
                 "VALUES (NULL, '2026-01-01T00:00:00+00:00', 'bogus')"
             )
     conn.close()
+
+MULTI_USER_JOB_COLUMNS = (
+    "gpus_requested",
+    "gpu_ids_requested_json",
+    "lease_id",
+    "gpu_uuids_json",
+    "limits_json",
+    "scope_unit",
+    "queued_at",
+    "end_reason",
+    "env_allowlist_json",
+)
+
+
+def test_multi_user_job_columns_added():
+    conn = sqlite3.connect(":memory:")
+    migrations.apply(conn)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+    for column in MULTI_USER_JOB_COLUMNS:
+        assert column in cols
+    conn.close()
+
+
+def test_apply_can_stop_at_a_target_version():
+    conn = sqlite3.connect(":memory:")
+    migrations.apply(conn, target_version=2)
+    assert migrations.current_version(conn) == 2
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+    assert "lease_id" not in cols
+    conn.close()
+
+
+def test_version_two_database_migrates_without_data_loss():
+    conn = sqlite3.connect(":memory:")
+    migrations.apply(conn, target_version=2)
+    with conn:
+        conn.execute(
+            "INSERT INTO jobs (id, name, argv_json, uses_shell, state, env_redacted_json, "
+            "submitted_at, stdout_path, stderr_path) "
+            "VALUES ('j1', 'old', '[\"true\"]', 0, 'RUNNING', '{}', "
+            "'2026-01-01T00:00:00+00:00', '/o', '/e')"
+        )
+    migrations.apply(conn)
+    assert migrations.current_version(conn) == migrations.SCHEMA_VERSION
+    row = conn.execute(
+        "SELECT name, state, gpus_requested, limits_json, env_allowlist_json, lease_id "
+        "FROM jobs WHERE id = 'j1'"
+    ).fetchone()
+    assert row == ("old", "RUNNING", 0, "{}", "[]", None)
+    conn.close()
