@@ -119,10 +119,12 @@ gpu-run admin policy check FILE      # validate a policy file offline
 gpu-run admin reload                 # apply /etc/gpu-run/policy.toml
 gpu-run admin drain 3                # stop granting GPU 3 (existing lease runs out)
 gpu-run admin undrain 3
-gpu-run admin kill <job-id>          # any user's job
+gpu-run admin kill <job-id>          # any user's GPU job
 gpu-run admin preempt <job-id>       # stop it and queue a linked copy
 gpu-run admin audit --since 7d
 ```
+
+`admin kill` and `admin preempt` apply to GPU jobs, the ones the broker knows about. CPU-only jobs never reach the broker; their owners manage them.
 
 Adding a user is an ordinary group change: `usermod -aG gpu-users,nlp-lab alice`.
 
@@ -298,7 +300,8 @@ Users configure their own Telegram chat for their job events. The admin configur
 
 ### 6.1 Identity
 
-- The broker socket `/run/gpu-run/broker.sock` is owned by `gpu-run:gpu-users`, mode `0660`. Only `gpu-users` members can connect.
+- The broker socket `/run/gpu-run/broker.sock` is owned by `gpu-run:gpu-users`, mode `0660`. Only `gpu-users` members can connect. The broker also checks membership itself, at connect and on every request, using the groups named in the policy's `[access]` section (`users_group`, default `gpu-users`; `admins_group`, default `gpu-admins`).
+- Without a policy file, the broker applies no limits and relies on the socket's permissions alone. It logs a warning saying so.
 - The broker reads the caller's UID from the kernel (`SO_PEERCRED` on Linux; `LOCAL_PEERCRED` on macOS, for development only). The client never asserts its own identity.
 - Group membership is resolved from the system group database on **every** request, so a `usermod` takes effect without a restart.
 - Admin commands require membership in `gpu-admins` (or UID 0). The broker checks this. A client-side flag is never trusted.
@@ -310,6 +313,10 @@ Users configure their own Telegram chat for their job events. The admin configur
 
 ```toml
 version = 1
+
+[access]
+users_group = "gpu-users"     # who may use the broker ("" relies on socket permissions only)
+admins_group = "gpu-admins"   # who may run gpu-run admin commands (root always may)
 
 [defaults]
 gpus = "all"                  # GPUs any gpu-users member may lease
@@ -359,10 +366,10 @@ Group-wide caps (`group_max_gpus`) apply in addition to per-user caps. A request
 
 ### 6.4 Reload safety
 
-- `admin reload` (or `SIGHUP`) parses and validates the new file with the same Pydantic models as `admin policy check`.
+- `admin reload` (or `SIGHUP`) parses and validates the new file with the same Pydantic models as `admin policy check`, and also rejects a file naming GPUs the host does not have. `admin policy check` runs offline and cannot check GPU names.
 - An invalid file is rejected with `POLICY_REJECTED`, and the previous policy stays in force. A typo must never lock the lab out.
 - A valid file is applied atomically and recorded with its SHA-256 hash and the caller.
-- A policy change never kills running jobs. Queued requests that become unsatisfiable fail with `REQUEST_DENIED` and the blocking rule.
+- A policy change never kills running jobs. Queued requests that become unsatisfiable fail with `REQUEST_DENIED` and the blocking rule. The owner's supervisor is told at once (`lease.denied`), or when it next reconnects, and fails the job with `request_denied`.
 
 ## 7. Job lifecycle
 
@@ -390,7 +397,7 @@ Terminal states are `SUCCEEDED`, `FAILED`, `CANCELLED`, and `LOST`. The rules:
 - A non-zero exit code, a spawn error, a wall-clock timeout, or a `kill` policy violation produces `FAILED`, with a structured reason.
 - A user stop, admin kill, or preemption produces `CANCELLED` after the process exits.
 - `LOST` means the supervisor cannot prove the outcome after reconciliation.
-- Terminal states never transition again. `retry` and `admin preempt` create a new job linked through `parent_job_id`. A preempted copy re-enters the queue at its original position.
+- Terminal states never transition again. `retry` and `admin preempt` create a new job linked through `parent_job_id`. A preempted copy re-enters the queue behind the requests that were already waiting when it was preempted, ahead of any submitted later. (Re-queuing at its original submit time would usually hand it the same GPUs straight back.) An admin-killed job ends `CANCELLED` with `admin_kill`. That includes a queued job whose supervisor was offline: the broker refuses its re-request.
 
 ## 8. Restart and recovery
 
@@ -569,9 +576,9 @@ CLI → supervisor: `ping`, `submit`, `list`, `status`, `logs`, `stop`, `kill`, 
 
 Supervisor → broker: `hello` (answered by `welcome` with the caller's identity and the heartbeat timing), `lease.check`, `lease.request`, `lease.cancel`, `lease.heartbeat`, `lease.reclaim`, `lease.release`. One supervisor connection per user.
 
-Broker → supervisor (replies, or pushed on the persistent connection): `lease.queued`, `lease.granted`, `lease.reclaimed`, `lease.lost`, `queue.positions`, `job.stop` (with a reason: `admin_kill`, `preempted`, `policy_violation`), `error`.
+Broker → supervisor (replies, or pushed on the persistent connection): `lease.queued`, `lease.granted`, `lease.reclaimed`, `lease.lost`, `lease.denied`, `queue.positions`, `job.stop` (with a reason: `admin_kill`, `preempted`, `policy_violation`), `error`. A `lease.request` for a preempted job's copy names the job it replaces (`preempted_from`), which sets its place in the queue.
 
-CLI → broker: `gpus`, `queue`, `limits`, and `admin.*` (status, reload, policy-check, drain, undrain, kill, preempt, audit).
+CLI → broker: `gpus`, `queue`, `limits`, and `admin.*` (status, reload, drain, undrain, kill, preempt, audit). `admin policy check` is offline and never contacts the broker.
 
 ## 13. Technology choices
 
