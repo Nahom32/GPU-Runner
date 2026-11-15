@@ -242,7 +242,8 @@ class BrokerStore:
             self._event(event, record["requested_at"])
 
     def activate(self, lease_id: str, gpu_uuids: Sequence[str], *, now: str | None = None,
-                 boot_id: str | None = None, event: Mapping[str, Any] | None = None) -> None:
+                 boot_id: str | None = None, limits: Mapping[str, Any] | None = None,
+                 event: Mapping[str, Any] | None = None) -> None:
         """Grant *gpu_uuids* to a lease. Raises :class:`DoubleBooking` if any is held."""
         when = now or _utc_now()
         try:
@@ -259,6 +260,10 @@ class BrokerStore:
                     "ended_at = NULL, end_reason = NULL WHERE id = ?",
                     (when, when, boot_id, lease_id),
                 )
+                if limits is not None:
+                    self._conn.execute(
+                        "UPDATE leases SET limits_json = ? WHERE id = ?", (_dumps(dict(limits)), lease_id)
+                    )
                 self._event(event, when)
         except sqlite3.IntegrityError as exc:
             if "lease_gpus" in str(exc):
@@ -341,6 +346,27 @@ class BrokerStore:
             )
         ]
         return lease
+
+    # ---- policy versions ----
+
+    def record_policy_version(self, *, hash: str, path: str, accepted: bool, loaded_by: str | None,
+                              error: str | None = None, event: Mapping[str, Any] | None = None,
+                              now: str | None = None) -> None:
+        when = now or _utc_now()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO policy_versions (hash, loaded_at, loaded_by, path, accepted, error_redacted) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (hash, when, loaded_by, path, int(accepted), error),
+            )
+            self._event(event, when)
+
+    def policy_versions(self) -> list[dict[str, Any]]:
+        cursor = self._conn.execute("SELECT * FROM policy_versions ORDER BY id")
+        rows = [_row(cursor, row) for row in cursor.fetchall()]
+        for row in rows:
+            row["accepted"] = bool(row["accepted"])
+        return rows
 
     # ---- audit ----
 
