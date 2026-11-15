@@ -1,22 +1,28 @@
-"""Pure validation of the job lifecycle state machine (spec section 6).
+"""Pure validation of the job lifecycle state machine (spec section 7).
 
 State diagram::
 
-    SUBMITTED ──► STARTING ──► RUNNING ──► SUCCEEDED
-        │             │           ├──────► FAILED
-        │             │           ├──────► CANCELLED
-        │             │           └──────► LOST
-        │             ├──────────► FAILED
-        │             ├──────────► CANCELLED
-        │             └──────────► LOST
-        ├────────────────────────► CANCELLED
-        └────────────────────────► LOST
+    SUBMITTED ──► QUEUED ──► STARTING ──► RUNNING ──► SUCCEEDED
+        │           │           │            ├──────► FAILED
+        │           │           │            ├──────► CANCELLED
+        │           │           │            └──────► LOST
+        │           │           ├──────────► FAILED
+        │           │           ├──────────► CANCELLED
+        │           │           └──────────► LOST
+        │           ├──────────────────────► FAILED     (request denied)
+        │           ├──────────────────────► CANCELLED
+        │           └──────────────────────► LOST
+        ├──────────► STARTING                           (CPU-only jobs)
+        ├──────────────────────────────────► CANCELLED
+        └──────────────────────────────────► LOST
 
-The ``LOST`` edges out of ``SUBMITTED``/``STARTING`` and the ``CANCELLED``
-edge out of ``STARTING`` are not drawn in the specification diagram but are
-required by section 7: reconciliation may mark *any* non-terminal job
-``LOST`` when the process outcome cannot be proven, and a stop request may
-arrive before the process has started.
+GPU jobs wait in ``QUEUED`` until the broker grants a lease. CPU-only jobs
+skip the broker and go from ``SUBMITTED`` straight to ``STARTING``.
+Reconciliation may mark *any* non-terminal job ``LOST`` when the outcome
+cannot be proven, and a stop request may arrive before the process starts.
+
+Why a job ended is recorded separately as an :class:`EndReason`; see
+:func:`terminal_state_for` for how a reason and an exit result combine.
 
 This module performs no I/O. The supervisor validates a transition here
 before the repository records it, so an invalid edge can never reach the
@@ -34,6 +40,7 @@ class JobState(StrEnum):
     """Lifecycle states of a job, in canonical order."""
 
     SUBMITTED = "SUBMITTED"
+    QUEUED = "QUEUED"
     STARTING = "STARTING"
     RUNNING = "RUNNING"
     SUCCEEDED = "SUCCEEDED"
@@ -53,7 +60,10 @@ TERMINAL_STATES: frozenset[JobState] = frozenset(
 
 _ALLOWED: dict[JobState, frozenset[JobState]] = {
     JobState.SUBMITTED: frozenset(
-        {JobState.STARTING, JobState.CANCELLED, JobState.LOST}
+        {JobState.QUEUED, JobState.STARTING, JobState.CANCELLED, JobState.LOST}
+    ),
+    JobState.QUEUED: frozenset(
+        {JobState.STARTING, JobState.FAILED, JobState.CANCELLED, JobState.LOST}
     ),
     JobState.STARTING: frozenset(
         {JobState.RUNNING, JobState.FAILED, JobState.CANCELLED, JobState.LOST}
@@ -66,6 +76,35 @@ _ALLOWED: dict[JobState, frozenset[JobState]] = {
     JobState.CANCELLED: frozenset(),
     JobState.LOST: frozenset(),
 }
+
+
+class EndReason(StrEnum):
+    """Why a job reached its terminal state (stored in ``jobs.end_reason``)."""
+
+    EXIT = "exit"
+    USER_STOP = "user_stop"
+    USER_KILL = "user_kill"
+    ADMIN_KILL = "admin_kill"
+    PREEMPTED = "preempted"
+    TIMEOUT = "timeout"
+    POLICY_VIOLATION = "policy_violation"
+    SPAWN_ERROR = "spawn_error"
+    REQUEST_DENIED = "request_denied"
+    LOST = "lost"
+
+
+CANCELLATION_REASONS: frozenset[EndReason] = frozenset(
+    {EndReason.USER_STOP, EndReason.USER_KILL, EndReason.ADMIN_KILL, EndReason.PREEMPTED}
+)
+
+FAILURE_REASONS: frozenset[EndReason] = frozenset(
+    {
+        EndReason.TIMEOUT,
+        EndReason.POLICY_VIOLATION,
+        EndReason.SPAWN_ERROR,
+        EndReason.REQUEST_DENIED,
+    }
+)
 
 
 class LifecycleError(Exception):
@@ -128,7 +167,7 @@ def validate_transition(from_state: str | JobState, to_state: str | JobState) ->
 def resolve_terminal_state(
     exit_code: int | None, *, cancelled: bool = False
 ) -> JobState:
-    """Map a process exit result to its terminal state (spec section 6).
+    """Map a process exit result to its terminal state (spec section 7).
 
     A stop or kill request produces ``CANCELLED`` regardless of the exit
     code (a graceful SIGTERM handler may still exit ``0``). Otherwise
@@ -141,6 +180,47 @@ def resolve_terminal_state(
     if exit_code is None:
         raise LifecycleError("cannot resolve a terminal state without an exit code")
     return JobState.SUCCEEDED if exit_code == 0 else JobState.FAILED
+
+
+def terminal_state_for(
+    end_reason: str | EndReason | None,
+    *,
+    exit_code: int | None,
+    term_signal: int | None,
+) -> JobState:
+    """Combine an end reason with an exit result into a terminal state.
+
+    - A stop, kill, or preemption ends ``CANCELLED``, whatever the exit result
+      (a job killed with ``SIGKILL`` leaves no result at all).
+    - A timeout, policy violation, spawn error, or denied request ends
+      ``FAILED``, even if the process happened to exit ``0``.
+    - ``lost`` ends ``LOST``.
+    - Otherwise (a natural exit), ``exit_code == 0`` is ``SUCCEEDED`` and any
+      other code or a terminating signal is ``FAILED``. A natural exit with
+      no result is unprovable and raises :class:`LifecycleError`, so the
+      caller must decide on ``LOST`` explicitly.
+    """
+    reason = _coerce_reason(end_reason)
+    if reason in CANCELLATION_REASONS:
+        return JobState.CANCELLED
+    if reason in FAILURE_REASONS:
+        return JobState.FAILED
+    if reason is EndReason.LOST:
+        return JobState.LOST
+    if exit_code is not None:
+        return JobState.SUCCEEDED if exit_code == 0 else JobState.FAILED
+    if term_signal is not None:
+        return JobState.FAILED
+    raise LifecycleError("cannot resolve a natural exit without an exit result")
+
+
+def _coerce_reason(value: str | EndReason | None) -> EndReason | None:
+    if value is None or isinstance(value, EndReason):
+        return value
+    try:
+        return EndReason(value)
+    except ValueError as exc:
+        raise LifecycleError(f"unknown end reason: {value!r}") from exc
 
 
 def validate_history(

@@ -13,6 +13,7 @@ import pytest
 
 from gpu_run.lifecycle import (
     TERMINAL_STATES,
+    EndReason,
     InvalidTransition,
     JobState,
     LifecycleError,
@@ -22,11 +23,13 @@ from gpu_run.lifecycle import (
     coerce_state,
     is_terminal,
     resolve_terminal_state,
+    terminal_state_for,
     validate_history,
     validate_transition,
 )
 
 SUBMITTED = JobState.SUBMITTED
+QUEUED = JobState.QUEUED
 STARTING = JobState.STARTING
 RUNNING = JobState.RUNNING
 SUCCEEDED = JobState.SUCCEEDED
@@ -34,11 +37,13 @@ FAILED = JobState.FAILED
 CANCELLED = JobState.CANCELLED
 LOST = JobState.LOST
 
-# Spec section 6 diagram plus the section 7 recovery edges: reconciliation may
-# mark any non-terminal job LOST, and a stop request may arrive before or
-# while the process is starting.
+# Spec section 7: GPU jobs wait in QUEUED for a lease; CPU-only jobs go from
+# SUBMITTED straight to STARTING. Reconciliation may mark any non-terminal
+# job LOST, a stop request may arrive at any point before the job ends, and a
+# queued request can fail when a policy change makes it unsatisfiable.
 EXPECTED_EDGES = {
-    SUBMITTED: {STARTING, CANCELLED, LOST},
+    SUBMITTED: {QUEUED, STARTING, CANCELLED, LOST},
+    QUEUED: {STARTING, FAILED, CANCELLED, LOST},
     STARTING: {RUNNING, FAILED, CANCELLED, LOST},
     RUNNING: {SUCCEEDED, FAILED, CANCELLED, LOST},
     SUCCEEDED: set(),
@@ -51,6 +56,7 @@ EXPECTED_EDGES = {
 def test_states_declared_in_spec_order():
     assert [state.value for state in JobState] == [
         "SUBMITTED",
+        "QUEUED",
         "STARTING",
         "RUNNING",
         "SUCCEEDED",
@@ -64,7 +70,7 @@ def test_terminal_states_match_spec():
     assert TERMINAL_STATES == frozenset({SUCCEEDED, FAILED, CANCELLED, LOST})
     for state in TERMINAL_STATES:
         assert is_terminal(state)
-    for state in (SUBMITTED, STARTING, RUNNING):
+    for state in (SUBMITTED, QUEUED, STARTING, RUNNING):
         assert not is_terminal(state)
 
 
@@ -233,3 +239,81 @@ def test_property_random_histories_never_branch():
             if shuffled != history:
                 with pytest.raises(LifecycleError):
                     validate_history(shuffled)
+
+
+# ---- end reasons (multi-user design) ----
+
+
+def test_queued_gpu_job_path_is_valid():
+    history = [
+        (SUBMITTED, QUEUED),
+        (QUEUED, STARTING),
+        (STARTING, RUNNING),
+        (RUNNING, SUCCEEDED),
+    ]
+    assert validate_history(history) == SUCCEEDED
+
+
+def test_queued_job_cannot_skip_starting():
+    with pytest.raises(InvalidTransition):
+        validate_transition(QUEUED, RUNNING)
+    with pytest.raises(InvalidTransition):
+        validate_transition(QUEUED, SUCCEEDED)
+
+
+@pytest.mark.parametrize(
+    "reason", [EndReason.USER_STOP, EndReason.USER_KILL, EndReason.ADMIN_KILL, EndReason.PREEMPTED]
+)
+def test_cancellation_reasons_end_cancelled(reason):
+    assert terminal_state_for(reason, exit_code=0, term_signal=None) == CANCELLED
+    assert terminal_state_for(reason, exit_code=None, term_signal=15) == CANCELLED
+    # A job stopped with SIGKILL leaves no exit result; it is still cancelled.
+    assert terminal_state_for(reason, exit_code=None, term_signal=None) == CANCELLED
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        EndReason.TIMEOUT,
+        EndReason.POLICY_VIOLATION,
+        EndReason.SPAWN_ERROR,
+        EndReason.REQUEST_DENIED,
+    ],
+)
+def test_failure_reasons_end_failed_even_with_zero_exit(reason):
+    assert terminal_state_for(reason, exit_code=0, term_signal=None) == FAILED
+    assert terminal_state_for(reason, exit_code=None, term_signal=None) == FAILED
+
+
+def test_lost_reason_ends_lost():
+    assert terminal_state_for(EndReason.LOST, exit_code=None, term_signal=None) == LOST
+
+
+@pytest.mark.parametrize("reason", [None, EndReason.EXIT])
+def test_natural_exit_follows_the_exit_result(reason):
+    assert terminal_state_for(reason, exit_code=0, term_signal=None) == SUCCEEDED
+    assert terminal_state_for(reason, exit_code=1, term_signal=None) == FAILED
+    assert terminal_state_for(reason, exit_code=None, term_signal=9) == FAILED
+    with pytest.raises(LifecycleError):
+        terminal_state_for(reason, exit_code=None, term_signal=None)
+
+
+def test_end_reasons_accept_stored_strings():
+    assert terminal_state_for("user_stop", exit_code=0, term_signal=None) == CANCELLED
+    with pytest.raises(LifecycleError):
+        terminal_state_for("bogus", exit_code=0, term_signal=None)
+
+
+def test_end_reason_values_match_spec():
+    assert {reason.value for reason in EndReason} == {
+        "exit",
+        "user_stop",
+        "user_kill",
+        "admin_kill",
+        "preempted",
+        "timeout",
+        "policy_violation",
+        "spawn_error",
+        "request_denied",
+        "lost",
+    }
