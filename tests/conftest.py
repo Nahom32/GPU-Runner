@@ -17,7 +17,7 @@ from gpu_run.broker.local import LocalBroker
 from gpu_run.client import SupervisorClient
 from gpu_run.config import Config, JobsConfig, ServerConfig
 from gpu_run.supervisor import Supervisor
-from gpu_run.broker.config import BrokerConfig, BrokerSection, SchedulingSection
+from gpu_run.broker.config import BrokerConfig, BrokerSection, MonitoringSection, SchedulingSection
 from gpu_run.broker.identity import Identity
 from gpu_run.broker.server import Broker
 from gpu_run.monitoring.fake import FakeGpus
@@ -106,7 +106,7 @@ def start_broker(broker_dir, fake_gpus):
     """Start a broker with one extra listener per test user (alice.sock, bob.sock, ...)."""
     running: list[ServiceThread] = []
 
-    def _start(gpus=None, pid_owner=None, policy=None, **scheduling) -> Broker:
+    def _start(gpus=None, pid_owner=None, policy=None, monitoring_interval=None, **scheduling) -> Broker:
         if policy is not None:
             (broker_dir / "policy.toml").write_text(policy)
         config = BrokerConfig(
@@ -117,6 +117,7 @@ def start_broker(broker_dir, fake_gpus):
                 policy_path=str(broker_dir / "policy.toml"),
             ),
             scheduling=SchedulingSection(**scheduling),
+            monitoring=MonitoringSection(interval=monitoring_interval or "10s"),
         )
         broker = Broker(
             config,

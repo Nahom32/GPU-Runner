@@ -268,7 +268,9 @@ def gpus(ctx: typer.Context) -> None:
                 job,
                 f"{gpu.utilization_percent:.0f}%" if gpu.utilization_percent is not None else "-",
                 _memory(gpu.memory_used, gpu.memory_total),
-                gpu.state + (" (drain pending)" if gpu.drained and gpu.state != "drained" else ""),
+                gpu.state
+                + (" (drain pending)" if gpu.drained and gpu.state != "drained" else "")
+                + (f"; UNLEASED USE: {', '.join(gpu.unleased)}" if gpu.unleased else ""),
             )
         )
     if rows:

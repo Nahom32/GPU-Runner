@@ -558,6 +558,7 @@ class GpuView(BaseModel):
     utilization_percent: float | None = None
     memory_used: int | None = None
     memory_total: int | None = None
+    unleased: list[str] = []  # "bob (pid 81234)": processes on this GPU without a lease for it
 
 
 class QueueView(BaseModel):
