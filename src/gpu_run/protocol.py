@@ -184,6 +184,7 @@ class JobView(BaseModel):
     argv: list[str]
     uses_shell: bool = False
     cwd: str | None = None
+    env_allowlist: list[str] = []
     gpus_requested: int = 0
     gpu_ids_requested: list[int] | None = None
     gpu_uuids: list[str] | None = None
