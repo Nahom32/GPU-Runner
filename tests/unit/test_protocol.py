@@ -350,3 +350,29 @@ def test_unknown_type_error_names_the_channel():
 
 def test_payload_models_alias_is_the_request_registry():
     assert PAYLOAD_MODELS is SUPERVISOR_REQUESTS.models
+
+
+# ---- broker channel and request refs ----
+
+from gpu_run.protocol import BROKER_REQUESTS, BROKER_RESPONSES  # noqa: E402
+
+
+def test_ref_round_trips_and_is_omitted_when_unset():
+    frame = encode("lease.release", {"lease_id": "L1"}, registry=BROKER_REQUESTS, ref="7")
+    assert decode(frame, registry=BROKER_REQUESTS).ref == "7"
+    assert b"ref" not in encode("ping")
+    assert decode(encode("ping")).ref is None
+
+
+def test_broker_and_supervisor_channels_are_separate():
+    with pytest.raises(UnknownMessageType):
+        decode(encode("hello", {}, registry=BROKER_REQUESTS))
+    with pytest.raises(UnknownMessageType):
+        decode(encode("submit", {"name": "j", "argv": ["x"]}), registry=BROKER_REQUESTS)
+    granted = {"job_id": "j", "lease_id": "L", "gpu_uuids": ["GPU-a"]}
+    assert decode(encode("lease.granted", granted, registry=BROKER_RESPONSES), registry=BROKER_RESPONSES).payload.gpu_uuids == ["GPU-a"]
+
+
+def test_lease_requests_need_at_least_one_gpu():
+    with pytest.raises(InvalidPayload):
+        decode(_frame("lease.request", {"job_id": "j", "gpus": 0}), registry=BROKER_REQUESTS)

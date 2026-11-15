@@ -122,3 +122,101 @@ def process_alive(pid: int) -> bool:
         return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
     except psutil.NoSuchProcess:
         return False
+
+
+ServiceThread = SupervisorThread  # runs anything with run(ready=) and request_shutdown()
+
+
+class BrokerLink:
+    """A blocking, persistent test connection to a broker socket."""
+
+    def __init__(self, path) -> None:
+        import socket as _socket
+
+        self.sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        self.sock.connect(str(path))
+        # A raw buffer rather than makefile(): a file object is unusable after
+        # a read times out, and these tests wait with timeouts on purpose.
+        self._buffer = bytearray()
+        self._refs = 0
+        self.inbox: list = []
+
+    def send(self, msg_type: str, payload: dict | None = None, *, ref: str | None = "auto") -> str | None:
+        from gpu_run.protocol import BROKER_REQUESTS, encode
+
+        if ref == "auto":
+            self._refs += 1
+            ref = str(self._refs)
+        self.sock.sendall(encode(msg_type, payload or {}, registry=BROKER_REQUESTS, ref=ref))
+        return ref
+
+    def recv(self, timeout: float = 5.0):
+        from gpu_run.protocol import MAX_FRAME_BYTES, BROKER_RESPONSES, decode
+
+        if self.inbox:
+            return self.inbox.pop(0)
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self._buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no frame from the broker")
+            self.sock.settimeout(remaining)
+            try:
+                data = self.sock.recv(MAX_FRAME_BYTES)
+            except (TimeoutError, OSError) as exc:
+                if isinstance(exc, TimeoutError) or "timed out" in str(exc):
+                    raise TimeoutError("no frame from the broker") from None
+                raise
+            if not data:
+                raise ConnectionError("broker closed the connection")
+            self._buffer.extend(data)
+        end = self._buffer.index(b"\n") + 1
+        line = bytes(self._buffer[:end])
+        del self._buffer[:end]
+        return decode(line, registry=BROKER_RESPONSES)
+
+    def call(self, msg_type: str, payload: dict | None = None, timeout: float = 5.0):
+        """Send a request and return its reply, keeping unrelated pushes in the inbox."""
+        ref = self.send(msg_type, payload)
+        held = []
+        while True:
+            message = self.recv(timeout)
+            if message.ref == ref:
+                self.inbox = held + self.inbox
+                return message
+            held.append(message)
+
+    def wait_for(self, msg_type: str, timeout: float = 5.0, **match):
+        deadline = time.monotonic() + timeout
+        held = []
+        try:
+            while time.monotonic() < deadline:
+                try:
+                    message = self.recv(max(deadline - time.monotonic(), 0.01))
+                except TimeoutError:
+                    break
+                if message.type == msg_type and all(
+                    getattr(message.payload, key) == value for key, value in match.items()
+                ):
+                    return message
+                held.append(message)
+        finally:
+            self.inbox = held + self.inbox
+        raise AssertionError(f"no {msg_type} {match} within {timeout}s; got {[m.type for m in held]}")
+
+    def nothing_for(self, msg_type: str, seconds: float = 0.5) -> bool:
+        try:
+            self.wait_for(msg_type, timeout=seconds)
+        except AssertionError:
+            return True
+        return False
+
+    def close(self) -> None:
+        import socket as _socket
+
+        # Shut down explicitly so the peer sees EOF even if a reference lingers.
+        for action in (lambda: self.sock.shutdown(_socket.SHUT_RDWR), self.sock.close):
+            try:
+                action()
+            except OSError:
+                pass

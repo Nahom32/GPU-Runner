@@ -17,7 +17,17 @@ from gpu_run.broker.local import LocalBroker
 from gpu_run.client import SupervisorClient
 from gpu_run.config import Config, JobsConfig, ServerConfig
 from gpu_run.supervisor import Supervisor
-from support import TEST_GPUS, SupervisorThread, kill_recorded_jobs
+from gpu_run.broker.config import BrokerConfig, BrokerSection, SchedulingSection
+from gpu_run.broker.identity import Identity
+from gpu_run.broker.server import Broker
+from gpu_run.monitoring.fake import FakeGpus
+from support import TEST_GPUS, BrokerLink, ServiceThread, SupervisorThread, kill_recorded_jobs
+
+USERS = {
+    "alice": Identity(uid=50001, username="alice", groups=frozenset({"gpu-users", "nlp-lab"})),
+    "bob": Identity(uid=50002, username="bob", groups=frozenset({"gpu-users", "vision-lab"})),
+    "carol": Identity(uid=50003, username="carol", groups=frozenset({"gpu-users"})),
+}
 
 
 @pytest.fixture
@@ -63,3 +73,103 @@ def start_supervisor(make_config):
 def client(state_dir):
     return SupervisorClient(state_dir / "supervisor.sock")
 
+
+
+@pytest.fixture
+def broker_dir():
+    path = Path(tempfile.mkdtemp(prefix="gb-", dir="/tmp"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def fake_gpus():
+    return FakeGpus(2)
+
+
+@pytest.fixture
+def start_broker(broker_dir, fake_gpus):
+    """Start a broker with one extra listener per test user (alice.sock, bob.sock, ...)."""
+    running: list[ServiceThread] = []
+
+    def _start(gpus=None, pid_owner=None, **scheduling) -> Broker:
+        config = BrokerConfig(
+            broker=BrokerSection(
+                socket_path=str(broker_dir / "broker.sock"),
+                state_dir=str(broker_dir),
+                socket_group="",
+            ),
+            scheduling=SchedulingSection(**scheduling),
+        )
+        broker = Broker(
+            config,
+            gpus=gpus or fake_gpus,
+            tick_interval=0.05,
+            pid_owner=pid_owner or (lambda pid: None),
+            extra_listeners=[(broker_dir / f"{name}.sock", ident) for name, ident in USERS.items()],
+        )
+        runner = ServiceThread(broker).start()
+        broker.test_runner = runner  # lets a test stop and restart the broker
+        running.append(runner)
+        return broker
+
+    yield _start
+    for runner in running:
+        runner.stop()
+
+
+@pytest.fixture
+def link(broker_dir):
+    """Open a persistent connection as a test user: link("alice")."""
+    links: list[BrokerLink] = []
+
+    def _open(user: str | None = None, hello: bool = True) -> BrokerLink:
+        path = broker_dir / (f"{user}.sock" if user else "broker.sock")
+        connection = BrokerLink(path)
+        links.append(connection)
+        if hello:
+            reply = connection.call("hello")
+            assert reply.type == "welcome", reply
+        return connection
+
+    yield _open
+    for connection in links:
+        connection.close()
+
+
+@pytest.fixture
+def user_supervisor(broker_dir):
+    """Start a supervisor for a test user, connected to the broker: user_supervisor("alice")."""
+    from gpu_run.broker.backend import RemoteBackend
+
+    started: list[tuple[SupervisorThread, Path]] = []
+
+    def _start(user: str, **jobs_overrides):
+        state = Path(tempfile.mkdtemp(prefix=f"gr-{user[:3]}-", dir="/tmp"))
+        config = Config(
+            server=ServerConfig(state_dir=str(state), broker="system", broker_socket=str(broker_dir / f"{user}.sock")),
+            jobs=JobsConfig(**jobs_overrides),
+        )
+        backend = RemoteBackend(config.server.broker_socket, retry_min=0.05, retry_max=0.2, request_timeout=5)
+        runner = SupervisorThread(Supervisor(config, broker=backend, poll_interval=0.05)).start()
+        runner.state_dir = state
+        runner.client = SupervisorClient(state / "supervisor.sock")
+        runner.config = config
+        started.append((runner, state))
+        return runner
+
+    def _restart(runner):
+        runner.stop()
+        backend = RemoteBackend(runner.config.server.broker_socket, retry_min=0.05, retry_max=0.2, request_timeout=5)
+        again = SupervisorThread(Supervisor(runner.config, broker=backend, poll_interval=0.05)).start()
+        again.state_dir, again.client, again.config = runner.state_dir, runner.client, runner.config
+        started.append((again, runner.state_dir))
+        return again
+
+    _start.restart = _restart
+    yield _start
+    for runner, _ in started:
+        runner.stop()
+    for _, state in started:
+        kill_recorded_jobs(state / "gpu-run.db")
+        shutil.rmtree(state, ignore_errors=True)
