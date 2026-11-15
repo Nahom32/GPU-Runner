@@ -63,6 +63,13 @@ class RequestError(Exception):
         self.message = message
 
 
+@dataclass(frozen=True)
+class ReloadResult:
+    accepted: bool
+    hash: str | None = None
+    error: str | None = None
+
+
 @dataclass
 class _Connection:
     identity: Identity
@@ -573,6 +580,115 @@ class Broker:
         except enforcement.Denied as exc:
             raise RequestError("request_denied", str(exc)) from exc
 
+    def reload_policy(self, actor: Identity | None) -> ReloadResult:
+        """Re-read the policy file and apply it atomically, or keep the old one.
+
+        A rejected file never changes anything but the audit trail. An
+        accepted one applies at once: running leases are untouched, and queued
+        requests it now forbids are denied with the rule, and their owners told.
+        """
+        path = Path(self.config.broker.policy_path)
+        loaded_by = actor.username if actor else "SIGHUP"
+        actor_fields = {"actor_uid": actor.uid if actor else None, "actor_username": loaded_by}
+        text_hash: str | None = None
+        try:
+            policy, text_hash = load_policy(path)
+            self._check_gpu_refs(policy)
+        except PolicyError as exc:
+            message = str(exc)
+            self.store.record_policy_version(
+                hash=text_hash or "-",
+                path=str(path),
+                accepted=False,
+                loaded_by=loaded_by,
+                error=message,
+                event={
+                    "type": "POLICY_REJECTED",
+                    "dedupe_key": new_id(),
+                    **actor_fields,
+                    "payload": {"path": str(path), "error": message},
+                },
+            )
+            log.error("rejected the new policy; keeping the previous one: %s", message)
+            return ReloadResult(False, text_hash, message)
+
+        self.policy, self.policy_hash = policy, text_hash
+        self.store.record_policy_version(
+            hash=text_hash,
+            path=str(path),
+            accepted=True,
+            loaded_by=loaded_by,
+            event={
+                "type": "POLICY_RELOADED",
+                "dedupe_key": f"{text_hash}:{new_id()}",
+                **actor_fields,
+                "payload": {"hash": text_hash, "path": str(path), "gpus": self._gpu_ref_map(policy)},
+            },
+        )
+        log.info("applied policy %s (%s), loaded by %s", path, text_hash[:12], loaded_by)
+        self._deny_forbidden_requests()
+        self._kick()
+        return ReloadResult(True, text_hash)
+
+    def _policy_refs(self, policy: Policy) -> list[tuple[str, Any]]:
+        refs: list[tuple[str, Any]] = []
+        sections = [("defaults", policy.defaults)]
+        sections += [(f"groups.{name}", rules) for name, rules in policy.groups.items()]
+        sections += [(f"users.{name}", rules) for name, rules in policy.users.items()]
+        for where, rules in sections:
+            if isinstance(rules.gpus, list):
+                refs += [(where, ref) for ref in rules.gpus]
+        for number, reservation in enumerate(policy.reservations, start=1):
+            refs += [(f"reservations[{number}]", ref) for ref in reservation.gpus]
+        return refs
+
+    def _check_gpu_refs(self, policy: Policy) -> None:
+        """Reject a policy naming GPUs this host has never had."""
+        known = self.store.gpus()
+        if not known:
+            return  # nothing to check against (NVML unavailable)
+        indices = {g["gpu_index"] for g in known if g["present"]}
+        uuids = {g["uuid"] for g in known}
+        unknown = [
+            f"GPU {ref} in {where}"
+            for where, ref in self._policy_refs(policy)
+            if not (ref in uuids or (isinstance(ref, int) and ref in indices))
+        ]
+        if unknown:
+            raise PolicyError(
+                "the policy names GPUs this host does not have: " + ", ".join(unknown)
+                + f" (indices: {sorted(indices)})"
+            )
+
+    def _gpu_ref_map(self, policy: Policy) -> dict[str, str]:
+        by_index = {g["gpu_index"]: g["uuid"] for g in self.store.gpus() if g["present"]}
+        return {str(ref): by_index.get(ref, ref) for _, ref in self._policy_refs(policy)}
+
+    def _deny_forbidden_requests(self) -> None:
+        for lease in self.store.live_leases():
+            if lease["state"] != "QUEUED":
+                continue
+            owner = self._lookup_identity(lease["uid"])
+            try:
+                self._admit(owner, lease["gpus_requested"], lease["gpu_uuids_requested"],
+                            lease["limits"].get("walltime_seconds"))
+            except RequestError as exc:
+                self.store.end_lease(
+                    lease["id"],
+                    "CANCELLED",
+                    reason=f"request_denied: {exc.message}",
+                    event={
+                        "type": "REQUEST_DENIED",
+                        "dedupe_key": f"{lease['id']}:REQUEST_DENIED",
+                        "actor_uid": owner.uid,
+                        "actor_username": owner.username,
+                        "lease_id": lease["id"],
+                        "payload": {"job_id": lease["job_ref"], "reason": exc.message, "after": "policy reload"},
+                    },
+                )
+                self._push(lease["uid"], "lease.denied", {"job_id": lease["job_ref"], "reason": exc.message})
+                log.info("denied queued job %s of %s after the reload: %s", lease["job_ref"], owner.username, exc.message)
+
     def _load_initial_policy(self) -> None:
         path = Path(self.config.broker.policy_path)
         if not path.exists():
@@ -901,6 +1017,7 @@ def main(argv: list[str] | None = None) -> int:
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(signum, broker.request_shutdown)
+        loop.add_signal_handler(signal.SIGHUP, lambda: broker.reload_policy(None))
         await broker.run()
 
     try:

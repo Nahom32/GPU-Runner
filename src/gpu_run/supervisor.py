@@ -161,6 +161,7 @@ class Supervisor:
         self.broker.set_replaced_callback(self._on_lease_replaced)
         self.broker.set_lost_callback(self._on_lease_lost)
         self.broker.set_sync_source(self._queued_requests)
+        self.broker.set_denied_callback(self._on_lease_denied)
 
     # ------------------------------------------------------------------
     # lifecycle of the supervisor itself
@@ -623,6 +624,16 @@ class Supervisor:
         """The broker re-granted a running job's GPUs under a new lease id."""
         with contextlib.suppress(Exception):
             self.repo.update_job(lease.job_id, lease_id=lease.lease_id, gpu_uuids=list(lease.gpu_uuids))
+
+    def _on_lease_denied(self, job_id: str, reason: str) -> None:
+        """The broker refused a queued job (for example, after a policy change)."""
+        try:
+            job = self.repo.get_job(job_id)
+            if job is not None and job["state"] == JobState.QUEUED:
+                self._end(job_id, reason=EndReason.REQUEST_DENIED, exit_code=None, term_signal=None, message=reason)
+                log.info("job %s was denied by the broker: %s", job_id, reason)
+        except Exception:
+            log.exception("could not record the denial of job %s", job_id)
 
     def _on_lease_lost(self, job_id: str, reason: str) -> None:
         log.error("job %s keeps running, but its GPU lease was lost: %s", job_id, reason)

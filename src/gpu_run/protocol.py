@@ -486,6 +486,13 @@ class LeaseLostPayload(BaseModel):
     reason: str
 
 
+class LeaseDeniedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    reason: str
+
+
 class QueuePositionsPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -553,6 +560,7 @@ BROKER_RESPONSES = Registry(
         "lease.granted": LeaseGrantedPayload,
         "lease.reclaimed": LeaseGrantedPayload,
         "lease.lost": LeaseLostPayload,
+        "lease.denied": LeaseDeniedPayload,
         "queue.positions": QueuePositionsPayload,
         "job.stop": JobStopPayload,
         "gpus.view": GpusViewPayload,
