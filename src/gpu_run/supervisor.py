@@ -123,6 +123,16 @@ class _Watch:
     pid: int
     process_started_at: str
     kill_at: float | None = None  # monotonic deadline for SIGKILL escalation
+    deadline: float | None = None  # epoch seconds when the job's time limit runs out
+    timed_out: bool = False
+
+
+def _deadline(job: dict[str, Any]) -> float | None:
+    """When a running job's wall-clock limit expires, counted from its start."""
+    walltime = (job.get("limits") or {}).get("walltime_seconds")
+    if not walltime or not job.get("started_at"):
+        return None
+    return datetime.fromisoformat(job["started_at"]).timestamp() + float(walltime)
 
 
 def _utc_now() -> str:
@@ -722,7 +732,9 @@ class Supervisor:
                 "started_at": _utc_now(),
             },
         )
-        self._watches[job_id] = _Watch(job_id, process.pid, process.process_started_at)
+        self._watches[job_id] = _Watch(
+            job_id, process.pid, process.process_started_at, deadline=_deadline(self.repo.get_job(job_id))
+        )
 
     def _load_env(self, job_id: str) -> dict[str, str]:
         path = self.config.jobs_dir() / job_id / ENV_FILENAME
@@ -818,7 +830,7 @@ class Supervisor:
             self.broker.reclaim(
                 job_id, lease_id=job["lease_id"], gpu_uuids=job["gpu_uuids"] or []
             )
-        watch = _Watch(job_id, job["pid"], job["process_started_at"])
+        watch = _Watch(job_id, job["pid"], job["process_started_at"], deadline=_deadline(job))
         self._watches[job_id] = watch
         reason = EndReason(job["end_reason"]) if job["end_reason"] else None
         if reason in CANCELLATION_REASONS:
@@ -882,6 +894,8 @@ class Supervisor:
         now = time.monotonic()
         for watch in list(self._watches.values()):
             if _process_matches(watch.pid, watch.process_started_at):
+                if watch.deadline is not None and not watch.timed_out and time.time() >= watch.deadline:
+                    self._time_out(watch)
                 if watch.kill_at is not None and now >= watch.kill_at:
                     signal_process_group(watch.pid, signal.SIGKILL)
                     watch.kill_at = None
@@ -893,6 +907,17 @@ class Supervisor:
             signal_process_group(watch.pid, signal.SIGKILL)
             _reap(watch.pid)
             self._finalize(watch.job_id)
+
+    def _time_out(self, watch: _Watch) -> None:
+        """Stop a job whose wall-clock limit ran out: SIGTERM now, SIGKILL after the grace period."""
+        watch.timed_out = True
+        job = self.repo.get_job(watch.job_id)
+        if job["end_reason"] is None:  # an earlier stop request keeps its own reason
+            self.repo.update_job(watch.job_id, end_reason=EndReason.TIMEOUT.value)
+        log.info("job %s reached its time limit; stopping it", watch.job_id)
+        signal_process_group(watch.pid, signal.SIGTERM)
+        deadline = time.monotonic() + self.config.jobs.stop_grace_seconds
+        watch.kill_at = deadline if watch.kill_at is None else min(watch.kill_at, deadline)
 
     def _finalize(self, job_id: str, *, lost_message: str | None = None) -> None:
         """Resolve a job whose process has exited, from its durable exit result."""
