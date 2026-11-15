@@ -75,7 +75,7 @@ from gpu_run.protocol import (
 from gpu_run import recovery
 from gpu_run.events import models as events
 from gpu_run.notifications.base import Provider
-from gpu_run.notifications.outbox import Outbox
+from gpu_run.notifications.outbox import Backoff, Outbox
 from gpu_run.storage.repositories import Repository
 from gpu_run.wrapper import RESULT_FILENAME, read_exit_result, wrapper_command
 
@@ -232,6 +232,7 @@ class Supervisor:
             providers=self._providers,
             max_attempts=self.config.notifications.max_attempts,
             secrets=self._secrets,
+            backoff=Backoff(base=self.config.notifications.retry_base_seconds),
             on_dead=self._notification_dead,
         )
         self._outbox.recover()
@@ -1381,8 +1382,13 @@ def run_foreground(config: Config) -> int:
         backend = RemoteBackend(config.server.broker_socket)
     from gpu_run.notifications.telegram import telegram_from_env
 
+    from gpu_run.logsafety import protect_logs
+
+    protect_logs(collect_secrets(config))
     telegram = config.notifications.telegram
-    provider, problem = telegram_from_env(telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ)
+    provider, problem = telegram_from_env(
+        telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ, api_url=telegram.api_url
+    )
     if problem:
         log.warning("%s", problem)
     supervisor = Supervisor(

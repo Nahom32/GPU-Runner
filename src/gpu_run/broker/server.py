@@ -30,7 +30,7 @@ from gpu_run.broker import identity as identity_module
 from gpu_run.broker import enforcement, policing
 from gpu_run.events import models as events
 from gpu_run.notifications.base import Provider
-from gpu_run.notifications.outbox import Outbox
+from gpu_run.notifications.outbox import Backoff, Outbox
 from gpu_run.broker.config import BrokerConfig, BrokerConfigError, load_broker_config
 from gpu_run.broker.policy import DEFAULT_POLICY, Policy, PolicyError, load_policy
 from gpu_run.broker.resolution import EffectiveLimits, resolve
@@ -168,6 +168,7 @@ class Broker:
             providers=self._providers,
             max_attempts=self.config.notifications.max_attempts,
             secrets=self._secrets,
+            backoff=Backoff(base=self.config.notifications.retry_base_seconds),
             on_dead=self._notification_dead,
         )
         self._outbox.recover()
@@ -1426,8 +1427,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     from gpu_run.notifications.telegram import telegram_from_env
 
+    from gpu_run.logsafety import protect_logs
+
     telegram = config.notifications.telegram
-    provider, problem = telegram_from_env(telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ)
+    protect_logs([os.environ.get(telegram.token_env, ""), os.environ.get(telegram.chat_id_env, "")])
+    provider, problem = telegram_from_env(
+        telegram.enabled, telegram.token_env, telegram.chat_id_env, os.environ, api_url=telegram.api_url
+    )
     if problem:
         log.warning("%s", problem)
     broker = Broker(

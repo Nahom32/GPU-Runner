@@ -90,6 +90,7 @@ class TelegramSection(BaseModel):
     enabled: bool = False
     token_env: str = "GPU_BROKER_TELEGRAM_BOT_TOKEN"
     chat_id_env: str = "GPU_BROKER_TELEGRAM_CHAT_ID"
+    api_url: str = "https://api.telegram.org"
 
 
 class NotificationsSection(BaseModel):
@@ -106,6 +107,7 @@ class NotificationsSection(BaseModel):
         "GPU_HEALTH_WARNING",
     ]
     max_attempts: int = Field(default=8, ge=1)
+    retry_base_seconds: float = Field(default=5.0, gt=0)
     telegram: TelegramSection = TelegramSection()
 
 

@@ -85,6 +85,7 @@ class TelegramConfig(BaseModel):
     enabled: bool = False
     token_env: str = "GPU_RUN_TELEGRAM_BOT_TOKEN"
     chat_id_env: str = "GPU_RUN_TELEGRAM_CHAT_ID"
+    api_url: str = "https://api.telegram.org"  # or a self-hosted Bot API server
 
 
 class NotificationsConfig(BaseModel):
@@ -99,6 +100,7 @@ class NotificationsConfig(BaseModel):
         "JOB_PREEMPTED",
     ]
     max_attempts: int = 8
+    retry_base_seconds: float = 5.0  # first retry delay; doubles each attempt, with jitter
     telegram: TelegramConfig = TelegramConfig()
 
 

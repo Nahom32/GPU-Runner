@@ -71,7 +71,7 @@ class TelegramProvider:
 
 
 def telegram_from_env(
-    enabled: bool, token_env: str, chat_id_env: str, environ: Mapping[str, str]
+    enabled: bool, token_env: str, chat_id_env: str, environ: Mapping[str, str], *, api_url: str = API_BASE
 ) -> tuple[TelegramProvider | None, str | None]:
     """Build the provider from the named environment variables, or say why it cannot be built."""
     if not enabled:
@@ -79,4 +79,4 @@ def telegram_from_env(
     missing = [name for name in (token_env, chat_id_env) if not environ.get(name)]
     if missing:
         return None, f"Telegram is enabled but {' and '.join(missing)} is not set; notifications are off"
-    return TelegramProvider(environ[token_env], environ[chat_id_env]), None
+    return TelegramProvider(environ[token_env], environ[chat_id_env], api_base=api_url.rstrip("/")), None
