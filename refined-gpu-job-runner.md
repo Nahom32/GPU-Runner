@@ -232,6 +232,8 @@ Log rotation must not put Python in the output path. The supervisor periodically
 - Every lease request names a GPU count, a wall-clock limit (defaulting from policy), and optionally specific GPU IDs.
 - A request that can never be satisfied under current policy (more GPUs than the user's cap, or a disallowed GPU) is rejected at submit time with the rule that blocked it. No job record is created.
 - Satisfiable requests wait in a single queue. On every change (release, expiry, reload, drain), the broker scans the queue in arrival order and grants the **first request that fits**.
+- A request whose supervisor is disconnected keeps its place but is skipped until the supervisor reconnects, so GPUs are never granted to nobody.
+- Each user may have at most `max_queued` waiting requests; submit is refused beyond that.
 - **Starvation guard:** once the oldest request has waited longer than `policy.scheduling.reserve_after`, the broker stops granting smaller requests on the GPUs that request could use, until it starts.
 - **Reservations** restrict GPUs to a group for a time window. Before the window opens, the broker stops granting those GPUs to anyone else whose wall-clock limit would overlap it, so the GPUs are free when the window starts. Version 1 never preempts automatically.
 - When a lease is granted, the broker records the effective limits (wall-clock time, CPU, RAM, GPU memory) on the lease. The supervisor applies exactly those values.
@@ -239,16 +241,20 @@ Log rotation must not put Python in the output path. The supervisor periodically
 ### 5.7 Leases and heartbeats
 
 ```
-REQUESTED ──► QUEUED ──► ACTIVE ──► RELEASED
-    │            │          ├─────► EXPIRED
-    │            │          └─────► ORPHANED ──► RELEASED
-    └────────────┴──────────────► CANCELLED
+QUEUED ──► ACTIVE ──► RELEASED
+  │          ├──────► EXPIRED
+  │          └──────► ORPHANED ──► ACTIVE     (reclaimed by its supervisor)
+  │                       └──────► RELEASED   (its processes are gone)
+  └──────────────────────────────► CANCELLED
 ```
 
+Requests that can never be satisfied are refused before a lease record exists, so there is no separate "requested" state.
+
 - Supervisors keep one persistent connection to the broker and heartbeat every `heartbeat_interval` (default 10 s).
-- If heartbeats stop for `lease_ttl` (default 120 s), the broker checks NVML. If no process owned by the lease holder is on the leased GPUs, the lease becomes `EXPIRED` and the GPUs are freed. If processes remain, the lease becomes `ORPHANED`: the GPUs stay reserved and the admin is alerted. This prevents a crashed supervisor from causing a double booking.
-- A restarted supervisor reclaims its leases by lease ID during recovery. A reclaimed `ORPHANED` lease returns to `ACTIVE`.
-- A restarted broker restores leases from `broker.db` and gives every supervisor one `lease_ttl` to reconnect before applying the expiry rules.
+- If heartbeats stop for `lease_ttl` (default 120 s), the broker checks NVML. If no process owned by the lease holder is on the leased GPUs, the lease becomes `EXPIRED` and the GPUs are freed. If processes remain, the lease becomes `ORPHANED`: the GPUs stay reserved and the event is audited. If NVML cannot answer, the lease is kept as `ORPHANED`. This prevents a crashed supervisor from causing a double booking. An orphan is released once its processes exit.
+- A restarted supervisor reclaims its leases by lease ID during recovery. A reclaimed (or heartbeating) `ORPHANED` lease returns to `ACTIVE`. Reclaiming a lease that already expired re-grants its GPUs under a new lease ID if they are still free; otherwise the supervisor is told the lease was lost and the conflict is audited.
+- While the broker is unreachable, the supervisor keeps GPU jobs `QUEUED`, holds lease releases, and still runs CPU-only jobs. On every (re)connect it sends the held releases, reclaims its leases, and re-requests its queued jobs in order. Requests are idempotent per job.
+- A restarted broker restores leases and the queue from `broker.db`. Leases from a previous boot expire at once. Every other held lease gets a fresh heartbeat, giving its supervisor one `lease_ttl` to reconnect before the expiry rules apply. Held GPUs stay held throughout, so free GPUs can still be granted safely.
 
 ### 5.8 Policing
 
@@ -279,7 +285,7 @@ Supervisor events (sent to the job's owner):
 
 Broker events (audit trail and admin alerts):
 
-- `LEASE_GRANTED`, `LEASE_RELEASED`, `LEASE_EXPIRED`, `LEASE_ORPHANED`
+- `LEASE_GRANTED`, `LEASE_RELEASED`, `LEASE_EXPIRED`, `LEASE_ORPHANED`, `LEASE_RECLAIMED`, `LEASE_CONFLICT`
 - `REQUEST_DENIED` (with the blocking rule)
 - `UNLEASED_GPU_USE`, `POLICY_VIOLATION`, `GPU_HEALTH_WARNING`
 - `ADMIN_ACTION` (every `admin` command, with the caller), `POLICY_RELOADED`, `POLICY_REJECTED`
@@ -304,11 +310,6 @@ Users configure their own Telegram chat for their job events. The admin configur
 
 ```toml
 version = 1
-
-[scheduling]
-reserve_after = "6h"          # starvation guard
-heartbeat_interval = "10s"
-lease_ttl = "120s"
 
 [defaults]
 gpus = "all"                  # GPUs any gpu-users member may lease
@@ -492,7 +493,7 @@ System (broker):
 
 ```
 /etc/gpu-run/policy.toml                  root:root        0644
-/etc/gpu-run/broker.toml                  root:gpu-run     0640   (notification settings; secrets from env)
+/etc/gpu-run/broker.toml                  root:gpu-run     0640   (paths, lease and queue timing, notification settings; secrets from env)
 /var/lib/gpu-run/broker.db                gpu-run:gpu-run  0600
 /run/gpu-run/broker.sock                  gpu-run:gpu-users 0660
 /etc/systemd/system/gpu-broker.service
@@ -513,10 +514,28 @@ Per-user state directories and secret-bearing configuration are created with per
 
 ## 11. Configuration
 
+Broker `/etc/gpu-run/broker.toml` (who may use what lives in the policy file instead):
+
+```toml
+[broker]
+socket_path = "/run/gpu-run/broker.sock"
+state_dir = "/var/lib/gpu-run"
+socket_group = "gpu-users"
+
+[scheduling]
+heartbeat_interval = "10s"
+lease_ttl = "120s"
+reserve_after = "6h"          # starvation guard
+max_queued = 4                # per user, until the policy file overrides it
+```
+
+`GPU_BROKER_FAKE_GPUS=N` makes the broker serve N fake GPUs. It is for development and tests on hosts without NVIDIA GPUs, and the broker logs a warning when it is set.
+
 Per-user `~/.config/gpu-run/config.toml`:
 
 ```toml
 [server]
+broker = "system"             # or "local": allocate in-process, for a single-user machine
 broker_socket = "/run/gpu-run/broker.sock"
 socket_path = "~/.local/state/gpu-run/supervisor.sock"
 
@@ -544,13 +563,13 @@ Secrets are read from named environment variables. Secret values must never appe
 
 ## 12. Protocol
 
-Both sockets use the existing versioned, newline-delimited JSON framing: 64 KiB frame limit checked before parsing, a version check on every frame, and Pydantic validation.
+Both sockets use the existing versioned, newline-delimited JSON framing: 64 KiB frame limit checked before parsing, a version check on every frame, and Pydantic validation. Each direction of each socket has its own message registry, so a frame sent to the wrong peer is rejected. Frames may carry a `ref`; a reply repeats its request's `ref`, which matches replies to requests on the broker's persistent connection.
 
-CLI → supervisor: `submit`, `list`, `status`, `logs`, `stop`, `kill`, `retry`, `metrics`.
+CLI → supervisor: `ping`, `submit`, `list`, `status`, `logs`, `stop`, `kill`, `retry`, `metrics`.
 
-Supervisor → broker: `lease.request`, `lease.cancel`, `lease.heartbeat`, `lease.reclaim`, `lease.release`.
+Supervisor → broker: `hello` (answered by `welcome` with the caller's identity and the heartbeat timing), `lease.check`, `lease.request`, `lease.cancel`, `lease.heartbeat`, `lease.reclaim`, `lease.release`. One supervisor connection per user.
 
-Broker → supervisor (pushed on the persistent connection): `lease.granted`, `lease.denied`, `job.stop` (with a reason: `admin_kill`, `preempted`, `policy_violation`).
+Broker → supervisor (replies, or pushed on the persistent connection): `lease.queued`, `lease.granted`, `lease.reclaimed`, `lease.lost`, `queue.positions`, `job.stop` (with a reason: `admin_kill`, `preempted`, `policy_violation`), `error`.
 
 CLI → broker: `gpus`, `queue`, `limits`, and `admin.*` (status, reload, policy-check, drain, undrain, kill, preempt, audit).
 
