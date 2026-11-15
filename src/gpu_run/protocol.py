@@ -200,6 +200,7 @@ class JobView(BaseModel):
     end_reason: str | None = None
     parent_job_id: str | None = None
     queue_position: int | None = None
+    waiting_reason: str | None = None
     stdout_path: str
     stderr_path: str
 

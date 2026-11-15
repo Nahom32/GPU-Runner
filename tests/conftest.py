@@ -135,3 +135,41 @@ def link(broker_dir):
     yield _open
     for connection in links:
         connection.close()
+
+
+@pytest.fixture
+def user_supervisor(broker_dir):
+    """Start a supervisor for a test user, connected to the broker: user_supervisor("alice")."""
+    from gpu_run.broker.backend import RemoteBackend
+
+    started: list[tuple[SupervisorThread, Path]] = []
+
+    def _start(user: str, **jobs_overrides):
+        state = Path(tempfile.mkdtemp(prefix=f"gr-{user[:3]}-", dir="/tmp"))
+        config = Config(
+            server=ServerConfig(state_dir=str(state), broker="system", broker_socket=str(broker_dir / f"{user}.sock")),
+            jobs=JobsConfig(**jobs_overrides),
+        )
+        backend = RemoteBackend(config.server.broker_socket, retry_min=0.05, retry_max=0.2, request_timeout=5)
+        runner = SupervisorThread(Supervisor(config, broker=backend, poll_interval=0.05)).start()
+        runner.state_dir = state
+        runner.client = SupervisorClient(state / "supervisor.sock")
+        runner.config = config
+        started.append((runner, state))
+        return runner
+
+    def _restart(runner):
+        runner.stop()
+        backend = RemoteBackend(runner.config.server.broker_socket, retry_min=0.05, retry_max=0.2, request_timeout=5)
+        again = SupervisorThread(Supervisor(runner.config, broker=backend, poll_interval=0.05)).start()
+        again.state_dir, again.client, again.config = runner.state_dir, runner.client, runner.config
+        started.append((again, runner.state_dir))
+        return again
+
+    _start.restart = _restart
+    yield _start
+    for runner, _ in started:
+        runner.stop()
+    for _, state in started:
+        kill_recorded_jobs(state / "gpu-run.db")
+        shutil.rmtree(state, ignore_errors=True)

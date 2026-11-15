@@ -9,7 +9,7 @@ environment at use time via :func:`collect_secrets` and masked with
 import os
 import tomllib
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -53,6 +53,7 @@ class ServerConfig(BaseModel):
     name: str = "local"
     state_dir: str = "~/.local/state/gpu-run"
     socket_path: str | None = None
+    broker: Literal["system", "local"] = "system"
     broker_socket: str = "/run/gpu-run/broker.sock"
 
 

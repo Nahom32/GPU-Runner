@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from typing import Any, Callable, Iterator
 
 import psutil
 
+from gpu_run.broker.backend import LocalBackend, RemoteBackend
 from gpu_run.broker.local import Lease, LeaseDenied, LocalBroker
 from gpu_run.config import Config, ConfigError, collect_secrets, load_config, redact
 from gpu_run.ids import new_id
@@ -134,14 +136,14 @@ class Supervisor:
         self,
         config: Config,
         *,
-        broker: LocalBroker,
+        broker: LocalBroker | LocalBackend | RemoteBackend,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
         rotate_interval: float = DEFAULT_ROTATE_INTERVAL_SECONDS,
         db_busy_timeout_ms: int | None = None,
         environ: dict[str, str] | None = None,
     ) -> None:
         self.config = config
-        self.broker = broker
+        self.broker = LocalBackend(broker) if isinstance(broker, LocalBroker) else broker
         self.poll_interval = poll_interval
         self.rotate_interval = rotate_interval
         self._db_options = {} if db_busy_timeout_ms is None else {"busy_timeout_ms": db_busy_timeout_ms}
@@ -154,7 +156,11 @@ class Supervisor:
         self._poll_task: asyncio.Task | None = None
         self._client_tasks: set[asyncio.Task] = set()
         self._shutdown = asyncio.Event()
-        broker.set_grant_callback(self._on_grant)
+        self.broker.set_grant_callback(self._on_grant)
+        self.broker.set_stop_callback(self._on_broker_stop)
+        self.broker.set_replaced_callback(self._on_lease_replaced)
+        self.broker.set_lost_callback(self._on_lease_lost)
+        self.broker.set_sync_source(self._queued_requests)
 
     # ------------------------------------------------------------------
     # lifecycle of the supervisor itself
@@ -176,8 +182,9 @@ class Supervisor:
         self._repo = self._stack.enter_context(
             Repository.open(self.config.database_path(), **self._db_options)
         )
-        self._recover()
+        await self._recover()
         await self._listen(socket_path)
+        await self.broker.start()
         self._poll_task = asyncio.create_task(self._poll_loop(), name="gpu-run-poller")
         log.info("supervisor listening on %s", socket_path)
 
@@ -197,6 +204,7 @@ class Supervisor:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._poll_task = None
+        await self.broker.close()
         self._stack.close()
         self._repo = None
 
@@ -279,7 +287,10 @@ class Supervisor:
                 await self._stream_logs(message.payload, writer)
                 return
             handler = self._handlers()[message.type]
-            msg_type, payload = handler(message.payload)
+            result = handler(message.payload)
+            if inspect.isawaitable(result):
+                result = await result
+            msg_type, payload = result
         except RequestError as exc:
             await self._send_error(writer, exc.code, exc.message)
             return
@@ -318,10 +329,10 @@ class Supervisor:
     # ------------------------------------------------------------------
     # request handlers
 
-    def _submit(self, p: Any) -> tuple[str, dict[str, Any]]:
+    async def _submit(self, p: Any) -> tuple[str, dict[str, Any]]:
         self._validate_command(p.argv, p.uses_shell)
         if p.gpus > 0:
-            self._check_gpus(p.gpus, p.gpu_ids)
+            await self._check_gpus(p.gpus, p.gpu_ids)
         allowlist = [*self.config.jobs.env_allowlist, *p.env_allowlist]
         job_id = self._create_job(
             name=p.name,
@@ -335,10 +346,10 @@ class Supervisor:
             env=filter_environment(p.env, allowlist),
             parent_job_id=None,
         )
-        self._enqueue_new(job_id)
+        await self._enqueue_new(job_id)
         return "job", {"job": self._view(self.repo.get_job(job_id))}
 
-    def _retry(self, p: Any) -> tuple[str, dict[str, Any]]:
+    async def _retry(self, p: Any) -> tuple[str, dict[str, Any]]:
         original = self._resolve(p.job_id)
         if not is_terminal(original["state"]):
             raise RequestError(
@@ -348,7 +359,7 @@ class Supervisor:
             )
         gpus = original["gpus_requested"]
         if gpus > 0:
-            self._check_gpus(gpus, original["gpu_ids_requested"])
+            await self._check_gpus(gpus, original["gpu_ids_requested"])
         env_allowlist = original["env_allowlist"] or []
         allowlist = [*self.config.jobs.env_allowlist, *env_allowlist]
         requested = original["limits"] or {}
@@ -364,7 +375,7 @@ class Supervisor:
             env=filter_environment(p.env, allowlist),
             parent_job_id=original["id"],
         )
-        self._enqueue_new(job_id)
+        await self._enqueue_new(job_id)
         return "job", {"job": self._view(self.repo.get_job(job_id))}
 
     def _list(self, p: Any) -> tuple[str, dict[str, Any]]:
@@ -376,33 +387,36 @@ class Supervisor:
 
     def _stop(self, p: Any, *, kill: bool) -> tuple[str, dict[str, Any]]:
         job = self._resolve(p.job_id)
-        job_id = job["id"]
         state = JobState(job["state"])
         if state in TERMINAL_STATES:
-            raise RequestError("invalid_state", f"job {job_id} already finished ({state.value})")
+            raise RequestError("invalid_state", f"job {job['id']} already finished ({state.value})")
+        requested = getattr(p, "grace_period", None)  # kill requests carry no grace period
+        grace = requested if requested is not None else self.config.jobs.stop_grace_seconds
         reason = EndReason.USER_KILL if kill else EndReason.USER_STOP
+        self._stop_job(job, reason, grace=grace, kill=kill)
+        return "job", {"job": self._view(self.repo.get_job(job["id"]))}
 
+    def _stop_job(self, job: dict[str, Any], reason: EndReason, *, grace: float, kill: bool) -> None:
+        """Cancel a waiting job, or signal a running one (SIGTERM, then SIGKILL after *grace*)."""
+        job_id = job["id"]
+        state = JobState(job["state"])
         if state in (JobState.SUBMITTED, JobState.QUEUED):
             self.broker.cancel(job_id)
             self._end(job_id, reason=reason, exit_code=None, term_signal=None)
+            return
+        watch = self._watches.get(job_id)
+        if watch is None:
+            raise RequestError("internal", f"job {job_id} is {state.value} but not being observed")
+        # A kill upgrades an earlier stop; a repeated stop keeps the first reason.
+        if kill or job["end_reason"] is None:
+            self.repo.update_job(job_id, end_reason=reason.value)
+        if kill:
+            signal_process_group(watch.pid, signal.SIGKILL)
+            watch.kill_at = None
         else:
-            watch = self._watches.get(job_id)
-            if watch is None:
-                raise RequestError("internal", f"job {job_id} is {state.value} but not being observed")
-            # A kill upgrades an earlier stop; a repeated stop keeps the first reason.
-            if kill or job["end_reason"] is None:
-                self.repo.update_job(job_id, end_reason=reason.value)
-            if kill:
-                signal_process_group(watch.pid, signal.SIGKILL)
-                watch.kill_at = None
-            else:
-                grace = p.grace_period
-                if grace is None:
-                    grace = self.config.jobs.stop_grace_seconds
-                signal_process_group(watch.pid, signal.SIGTERM)
-                deadline = time.monotonic() + grace
-                watch.kill_at = deadline if watch.kill_at is None else min(watch.kill_at, deadline)
-        return "job", {"job": self._view(self.repo.get_job(job_id))}
+            signal_process_group(watch.pid, signal.SIGTERM)
+            deadline = time.monotonic() + grace
+            watch.kill_at = deadline if watch.kill_at is None else min(watch.kill_at, deadline)
 
     # ------------------------------------------------------------------
     # job creation and start
@@ -415,9 +429,9 @@ class Supervisor:
                 "invalid_request", "--shell takes the whole command as one quoted string"
             )
 
-    def _check_gpus(self, gpus: int, gpu_ids: list[int] | None) -> None:
+    async def _check_gpus(self, gpus: int, gpu_ids: list[int] | None) -> None:
         try:
-            self.broker.check(gpus=gpus, gpu_ids=gpu_ids)
+            await self.broker.check(gpus, gpu_ids)
         except LeaseDenied as exc:
             raise RequestError("request_denied", str(exc)) from exc
 
@@ -494,7 +508,7 @@ class Supervisor:
             }
         )
 
-    def _enqueue_new(self, job_id: str) -> None:
+    async def _enqueue_new(self, job_id: str) -> None:
         """Enqueue a just-created job; if that fails before any state change, undo the submit.
 
         The client is told the request failed, so a job that never left
@@ -502,7 +516,7 @@ class Supervisor:
         restart). Once a transition has committed the job is real and stays.
         """
         try:
-            self._enqueue(job_id)
+            await self._enqueue(job_id)
         except Exception:
             try:
                 if self.repo.delete_unstarted_job(job_id):
@@ -518,7 +532,7 @@ class Supervisor:
             for name, value in env.items()
         }
 
-    def _enqueue(self, job_id: str) -> None:
+    async def _enqueue(self, job_id: str) -> None:
         """Start a CPU-only job now, or queue a GPU job for a lease."""
         job = self.repo.get_job(job_id)
         if job["gpus_requested"] == 0:
@@ -530,15 +544,9 @@ class Supervisor:
             updates={"queued_at": _utc_now()},
             reason={"gpus": job["gpus_requested"]},
         )
-        limits = job["limits"] or {}
         try:
             # A grant that fits right away arrives through _on_grant before this returns.
-            self.broker.request(
-                job_id,
-                gpus=job["gpus_requested"],
-                gpu_ids=job["gpu_ids_requested"],
-                walltime_seconds=limits.get("walltime_seconds"),
-            )
+            await self.broker.request(job_id, **self._request_spec(job))
         except LeaseDenied as exc:
             self._end(
                 job_id,
@@ -560,9 +568,7 @@ class Supervisor:
             if job is None or job["state"] == JobState.QUEUED:
                 # Still queued, but its request was consumed by the grant: ask again
                 # shortly rather than leaving it queued forever.
-                asyncio.get_running_loop().call_later(
-                    GRANT_RETRY_SECONDS, self._retry_request, lease.job_id
-                )
+                self._retry_request_later(lease.job_id)
 
     def _safe_get(self, job_id: str) -> dict[str, Any] | None:
         try:
@@ -570,22 +576,66 @@ class Supervisor:
         except sqlite3.Error:
             return None
 
-    def _retry_request(self, job_id: str) -> None:
+    def _retry_request_later(self, job_id: str) -> None:
+        loop = asyncio.get_running_loop()
+        loop.call_later(GRANT_RETRY_SECONDS, lambda: loop.create_task(self._retry_request(job_id)))
+
+    async def _retry_request(self, job_id: str) -> None:
         if self._repo is None:
             return
         try:
             job = self.repo.get_job(job_id)
             if job is not None and job["state"] == JobState.QUEUED and self.broker.queue_position(job_id) is None:
-                self._requeue(job)
+                await self._requeue(job)
         except Exception:
             log.exception("could not re-request a lease for job %s", job_id)
-            asyncio.get_running_loop().call_later(GRANT_RETRY_SECONDS, self._retry_request, job_id)
+            self._retry_request_later(job_id)
+
+    def _request_spec(self, job: dict[str, Any]) -> dict[str, Any]:
+        limits = job["limits"] or {}
+        return {
+            "job_name": job["name"],
+            "gpus": job["gpus_requested"],
+            "gpu_ids": job["gpu_ids_requested"],
+            "walltime_seconds": limits.get("walltime_seconds"),
+        }
+
+    def _queued_requests(self) -> list[dict[str, Any]]:
+        """Lease requests for every queued job, in queue order (re-sent after a broker reconnect)."""
+        if self._repo is None:
+            return []
+        queued = self.repo.list_jobs(states=[JobState.QUEUED.value])
+        queued.sort(key=lambda job: (job["queued_at"] or job["submitted_at"], job["id"]))
+        return [{"job_id": job["id"], **self._request_spec(job)} for job in queued]
+
+    def _on_broker_stop(self, job_id: str, reason: str) -> None:
+        """The broker asked us to stop a job (admin kill, preemption, or a policy violation)."""
+        try:
+            job = self.repo.get_job(job_id)
+            if job is None or is_terminal(job["state"]):
+                return
+            self._stop_job(job, EndReason(reason), grace=self.config.jobs.stop_grace_seconds, kill=False)
+            log.info("stopping job %s at the broker's request (%s)", job_id, reason)
+        except Exception:
+            log.exception("could not stop job %s for the broker", job_id)
+
+    def _on_lease_replaced(self, lease: Lease) -> None:
+        """The broker re-granted a running job's GPUs under a new lease id."""
+        with contextlib.suppress(Exception):
+            self.repo.update_job(lease.job_id, lease_id=lease.lease_id, gpu_uuids=list(lease.gpu_uuids))
+
+    def _on_lease_lost(self, job_id: str, reason: str) -> None:
+        log.error("job %s keeps running, but its GPU lease was lost: %s", job_id, reason)
+        with contextlib.suppress(Exception):
+            self.repo.update_job(job_id, lease_id=None)
 
     def _start(self, job_id: str, *, lease: Lease | None) -> None:
         job = self.repo.get_job(job_id)
         if job is None or job["state"] not in (JobState.SUBMITTED, JobState.QUEUED):
-            # Cancelled (or gone) while the grant was in flight.
-            if lease is not None:
+            # Cancelled (or gone) while the grant was in flight. Never release
+            # the lease a running job already holds: a repeated grant for it
+            # must not free GPUs that are in use.
+            if lease is not None and (job is None or job["lease_id"] != lease.lease_id):
                 self.broker.release(lease.lease_id)
             return
 
@@ -651,7 +701,7 @@ class Supervisor:
     # ------------------------------------------------------------------
     # recovery after a restart (spec section 8)
 
-    def _recover(self) -> None:
+    async def _recover(self) -> None:
         """Reconcile every non-terminal job left by a previous supervisor."""
         boot_id = read_boot_id()
         requeue: list[dict[str, Any]] = []
@@ -676,7 +726,7 @@ class Supervisor:
         requeue.sort(key=lambda job: (job["queued_at"] or job["submitted_at"], job["id"]))
         for job in requeue:
             try:
-                self._requeue(job)
+                await self._requeue(job)
             except Exception:
                 log.exception("could not requeue job %s", job["id"])
 
@@ -744,19 +794,13 @@ class Supervisor:
                 signal_process_group(watch.pid, signal.SIGTERM)
                 watch.kill_at = time.monotonic() + self.config.jobs.stop_grace_seconds
 
-    def _requeue(self, job: dict[str, Any]) -> None:
+    async def _requeue(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
         if job["state"] == JobState.SUBMITTED:
-            self._enqueue(job_id)
+            await self._enqueue(job_id)
             return
-        limits = job["limits"] or {}
         try:
-            self.broker.request(
-                job_id,
-                gpus=job["gpus_requested"],
-                gpu_ids=job["gpu_ids_requested"],
-                walltime_seconds=limits.get("walltime_seconds"),
-            )
+            await self.broker.request(job_id, **self._request_spec(job))
         except LeaseDenied as exc:
             self._end(
                 job_id,
@@ -926,6 +970,8 @@ class Supervisor:
         fields["limits"] = job.get("limits") or {}
         if job["state"] == JobState.QUEUED:
             fields["queue_position"] = self.broker.queue_position(job["id"])
+            if fields["queue_position"] is None and not self.broker.connected:
+                fields["waiting_reason"] = "waiting for the GPU broker to become reachable"
         return JobView(**fields).model_dump(mode="json")
 
     # ------------------------------------------------------------------
@@ -1071,9 +1117,14 @@ def main(argv: list[str] | None = None) -> int:
 
 def run_foreground(config: Config) -> int:
     """Serve until SIGTERM or SIGINT."""
-    gpus = discover_gpus()
-    log.info("found %d NVIDIA GPU(s)", len(gpus))
-    supervisor = Supervisor(config, broker=LocalBroker(gpus))
+    if config.server.broker == "local":
+        gpus = discover_gpus()
+        log.info("local mode: allocating %d NVIDIA GPU(s) in-process, for this user only", len(gpus))
+        backend: LocalBackend | RemoteBackend = LocalBackend(LocalBroker(gpus))
+    else:
+        log.info("using the system GPU broker at %s", config.server.broker_socket)
+        backend = RemoteBackend(config.server.broker_socket)
+    supervisor = Supervisor(config, broker=backend)
 
     async def _serve() -> None:
         loop = asyncio.get_running_loop()

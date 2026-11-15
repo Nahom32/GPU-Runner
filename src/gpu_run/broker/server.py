@@ -312,6 +312,7 @@ class Broker:
             raise RequestError("hello_required", "send hello before making lease requests")
         if kind == "lease.check":
             self._feasible(p.gpus, self._resolve_ids(p.gpu_ids))
+            self._check_queue_limit(conn.identity)
             return "ok", {}
         if kind == "lease.request":
             return self._request(conn, p, answering=message.ref is not None)
@@ -373,11 +374,7 @@ class Broker:
             )
             raise
 
-        queued = sum(1 for lease in self.store.live_leases() if lease["uid"] == who.uid and lease["state"] == "QUEUED")
-        limit = self.config.scheduling.max_queued
-        if queued >= limit:
-            raise RequestError("queue_limit", f"{who.username} already has {queued} queued request(s) (limit {limit})")
-
+        self._check_queue_limit(who)
         lease_id = new_id()
         self.store.add_queued(
             {
@@ -395,6 +392,15 @@ class Broker:
         )
         self._kick(answering=lease_id if answering else None)
         return self._lease_reply(self.store.get_lease(lease_id))
+
+    def _check_queue_limit(self, who: Identity) -> None:
+        queued = sum(1 for lease in self.store.live_leases() if lease["uid"] == who.uid and lease["state"] == "QUEUED")
+        limit = self.config.scheduling.max_queued
+        if queued >= limit:
+            raise RequestError(
+                "queue_limit",
+                f"{who.username} already has {queued} queued GPU request(s); the limit is {limit}",
+            )
 
     def _lease_reply(self, lease: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if lease["state"] == "QUEUED":
