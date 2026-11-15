@@ -159,6 +159,14 @@ def status(ctx: typer.Context, job_id: str = typer.Argument(..., help="Job id or
     ]
     if job.limits.get("walltime_seconds"):
         lines.append(("Time limit", format_duration(job.limits["walltime_seconds"])))
+    caps = []
+    if job.limits.get("max_memory_bytes"):
+        caps.append(f"{job.limits['max_memory_bytes'] / 2**30:.1f} GiB RAM")
+    if job.limits.get("max_cpus"):
+        caps.append(f"{job.limits['max_cpus']:g} CPUs")
+    if caps:
+        enforced = f"enforced by {job.scope_unit}" if job.scope_unit else "NOT enforced on this host"
+        lines.append(("Limits", f"{', '.join(caps)} ({enforced})"))
     lines.append(("Submitted", _local_time(job.submitted_at)))
     if job.started_at:
         lines.append(("Started", _local_time(job.started_at)))

@@ -51,9 +51,14 @@ from gpu_run.lifecycle import (
 from gpu_run.monitoring.gpu import discover_gpus
 from gpu_run.processes import (
     ProcessError,
+    ScopeSupport,
+    detect_scope_support,
     filter_environment,
     job_environment,
+    kill_scope,
     read_boot_id,
+    scope_command,
+    scope_unit_name,
     signal_process_group,
     spawn_job,
 )
@@ -125,6 +130,7 @@ class _Watch:
     kill_at: float | None = None  # monotonic deadline for SIGKILL escalation
     deadline: float | None = None  # epoch seconds when the job's time limit runs out
     timed_out: bool = False
+    scope_unit: str | None = None
 
 
 def _deadline(job: dict[str, Any]) -> float | None:
@@ -150,10 +156,18 @@ class Supervisor:
         poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
         rotate_interval: float = DEFAULT_ROTATE_INTERVAL_SECONDS,
         db_busy_timeout_ms: int | None = None,
+        scope_support: ScopeSupport | None = None,
         environ: dict[str, str] | None = None,
     ) -> None:
         self.config = config
         self.broker = LocalBackend(broker) if isinstance(broker, LocalBroker) else broker
+        if scope_support is None:
+            scope_support = (
+                ScopeSupport(False, "disabled in the configuration (jobs.systemd_scopes = \"never\")")
+                if config.jobs.systemd_scopes == "never"
+                else detect_scope_support()
+            )
+        self.scopes = scope_support
         self.poll_interval = poll_interval
         self.rotate_interval = rotate_interval
         self._db_options = {} if db_busy_timeout_ms is None else {"busy_timeout_ms": db_busy_timeout_ms}
@@ -196,6 +210,8 @@ class Supervisor:
         await self._recover()
         await self._listen(socket_path)
         await self.broker.start()
+        if not self.scopes.available:
+            log.warning("jobs will run without CPU and memory limits: %s", self.scopes.reason)
         self._poll_task = asyncio.create_task(self._poll_loop(), name="gpu-run-poller")
         log.info("supervisor listening on %s", socket_path)
 
@@ -340,10 +356,23 @@ class Supervisor:
     # ------------------------------------------------------------------
     # request handlers
 
+    async def _cpu_job_limits(self, walltime: float | None) -> dict[str, Any]:
+        """The policy's limits for a CPU-only job (just the walltime if the broker is unreachable)."""
+        try:
+            limits = await self.broker.job_limits(walltime)
+        except LeaseDenied as exc:
+            raise RequestError("request_denied", str(exc)) from exc
+        if limits is None:
+            return {"walltime_seconds": walltime} if walltime else {}
+        return limits
+
     async def _submit(self, p: Any) -> tuple[str, dict[str, Any]]:
         self._validate_command(p.argv, p.uses_shell)
         if p.gpus > 0:
             await self._check_gpus(p.gpus, p.gpu_ids)
+            limits = {"walltime_seconds": p.walltime_seconds} if p.walltime_seconds else {}
+        else:
+            limits = await self._cpu_job_limits(p.walltime_seconds)
         allowlist = [*self.config.jobs.env_allowlist, *p.env_allowlist]
         job_id = self._create_job(
             name=p.name,
@@ -352,7 +381,7 @@ class Supervisor:
             cwd=p.cwd,
             gpus=p.gpus,
             gpu_ids=p.gpu_ids,
-            limits={"walltime_seconds": p.walltime_seconds} if p.walltime_seconds else {},
+            limits=limits,
             env_allowlist=p.env_allowlist,
             env=filter_environment(p.env, allowlist),
             parent_job_id=None,
@@ -374,6 +403,11 @@ class Supervisor:
         env_allowlist = original["env_allowlist"] or []
         allowlist = [*self.config.jobs.env_allowlist, *env_allowlist]
         requested = original["limits"] or {}
+        walltime = requested.get("walltime_seconds")
+        if gpus > 0:
+            limits = {"walltime_seconds": walltime} if walltime else {}
+        else:
+            limits = await self._cpu_job_limits(walltime)
         job_id = self._create_job(
             name=original["name"],
             argv=original["argv"],
@@ -381,7 +415,7 @@ class Supervisor:
             cwd=original["cwd"],
             gpus=gpus,
             gpu_ids=original["gpu_ids_requested"],
-            limits={key: requested[key] for key in ("walltime_seconds",) if key in requested},
+            limits=limits,
             env_allowlist=env_allowlist,
             env=filter_environment(p.env, allowlist),
             parent_job_id=original["id"],
@@ -422,7 +456,7 @@ class Supervisor:
         if kill or job["end_reason"] is None:
             self.repo.update_job(job_id, end_reason=reason.value)
         if kill:
-            signal_process_group(watch.pid, signal.SIGKILL)
+            self._kill_now(watch)
             watch.kill_at = None
         else:
             signal_process_group(watch.pid, signal.SIGTERM)
@@ -704,6 +738,11 @@ class Supervisor:
         argv = wrapper_command(
             job["argv"], result_path=job_dir / RESULT_FILENAME, uses_shell=job["uses_shell"]
         )
+        limits = self.repo.get_job(job_id)["limits"] or {}
+        scope_unit = None
+        if self.scopes.available:
+            scope_unit = scope_unit_name(job_id)
+            argv = scope_command(self.scopes, job_id, argv, limits)
         try:
             process = spawn_job(
                 argv,
@@ -730,11 +769,25 @@ class Supervisor:
                 "process_started_at": process.process_started_at,
                 "boot_id": process.boot_id,
                 "started_at": _utc_now(),
+                "scope_unit": scope_unit,
             },
         )
         self._watches[job_id] = _Watch(
-            job_id, process.pid, process.process_started_at, deadline=_deadline(self.repo.get_job(job_id))
+            job_id,
+            process.pid,
+            process.process_started_at,
+            deadline=_deadline(self.repo.get_job(job_id)),
+            scope_unit=scope_unit,
         )
+        unenforced = [key for key in ("max_memory_bytes", "max_cpus") if limits.get(key)]
+        if scope_unit is None and unenforced:
+            with contextlib.suppress(Exception):
+                self.repo.insert_event(
+                    job_id,
+                    "LIMITS_NOT_ENFORCED",
+                    dedupe_key=f"{job_id}:LIMITS_NOT_ENFORCED",
+                    payload={"limits": unenforced, "reason": self.scopes.reason},
+                )
 
     def _load_env(self, job_id: str) -> dict[str, str]:
         path = self.config.jobs_dir() / job_id / ENV_FILENAME
@@ -830,7 +883,9 @@ class Supervisor:
             self.broker.reclaim(
                 job_id, lease_id=job["lease_id"], gpu_uuids=job["gpu_uuids"] or []
             )
-        watch = _Watch(job_id, job["pid"], job["process_started_at"], deadline=_deadline(job))
+        watch = _Watch(
+            job_id, job["pid"], job["process_started_at"], deadline=_deadline(job), scope_unit=job["scope_unit"]
+        )
         self._watches[job_id] = watch
         reason = EndReason(job["end_reason"]) if job["end_reason"] else None
         if reason in CANCELLATION_REASONS:
@@ -897,16 +952,25 @@ class Supervisor:
                 if watch.deadline is not None and not watch.timed_out and time.time() >= watch.deadline:
                     self._time_out(watch)
                 if watch.kill_at is not None and now >= watch.kill_at:
-                    signal_process_group(watch.pid, signal.SIGKILL)
+                    self._kill_now(watch)
                     watch.kill_at = None
                 continue
             # The wrapper (the group leader) has exited. Anything left in its
             # process group would keep holding the job's GPUs after the lease
             # is released, so remove it. Do this before reaping: an unreaped
             # leader keeps the group id from being reused.
-            signal_process_group(watch.pid, signal.SIGKILL)
+            self._kill_now(watch)
             _reap(watch.pid)
             self._finalize(watch.job_id)
+
+    def _kill_now(self, watch: _Watch) -> None:
+        """SIGKILL the job's process group and, if it has one, everything in its scope.
+
+        The scope also reaches children that left the process group with setsid.
+        """
+        signal_process_group(watch.pid, signal.SIGKILL)
+        if watch.scope_unit:
+            kill_scope(self.scopes, watch.scope_unit, signal.SIGKILL)
 
     def _time_out(self, watch: _Watch) -> None:
         """Stop a job whose wall-clock limit ran out: SIGTERM now, SIGKILL after the grace period."""
@@ -928,6 +992,11 @@ class Supervisor:
         if result is not None and result.get("spawn_error"):
             reason = EndReason.SPAWN_ERROR
             message = result["spawn_error"]
+        elif result is not None and result.get("oom_kill") and stored not in CANCELLATION_REASONS:
+            reason = EndReason.POLICY_VIOLATION
+            limit = (job["limits"] or {}).get("max_memory_bytes")
+            message = "the job exceeded its memory limit" + (f" of {limit / 2**30:.1f} GiB" if limit else "") + \
+                " and the kernel killed it"
         elif stored is not None:
             reason = stored
         else:

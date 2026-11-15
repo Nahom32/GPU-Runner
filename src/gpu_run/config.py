@@ -69,6 +69,7 @@ class JobsConfig(BaseModel):
 
     stop_grace_seconds: float = 10
     env_allowlist: list[str] = list(DEFAULT_ENV_ALLOWLIST)
+    systemd_scopes: Literal["auto", "never"] = "auto"  # run each job in its own systemd user scope
 
 
 class LogConfig(BaseModel):

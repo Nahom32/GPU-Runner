@@ -358,6 +358,17 @@ class Broker:
         if kind == "lease.heartbeat":
             self._heartbeat(conn, p.lease_ids)
             return "ok", {}
+        if kind == "job.limits":
+            # Limits for a CPU-only job, which needs no lease but is still capped.
+            limits = self._limits(conn.identity)
+            try:
+                walltime = enforcement.check_request(
+                    conn.identity, limits, gpus=0, gpu_uuids=None,
+                    walltime_seconds=p.walltime_seconds, slots=self._slots(),
+                )
+            except enforcement.Denied as exc:
+                raise RequestError("request_denied", str(exc)) from exc
+            return "job.limits", {"limits": enforcement.lease_limits(limits, walltime)}
         raise RequestError("protocol", f"unhandled message {kind!r}")
 
     def _limits_view(self, who: Identity) -> dict[str, Any]:

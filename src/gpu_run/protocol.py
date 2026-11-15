@@ -201,6 +201,7 @@ class JobView(BaseModel):
     parent_job_id: str | None = None
     queue_position: int | None = None
     waiting_reason: str | None = None
+    scope_unit: str | None = None
     stdout_path: str
     stderr_path: str
 
@@ -437,6 +438,18 @@ class EmptyPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class JobLimitsRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    walltime_seconds: float | None = Field(default=None, gt=0)
+
+
+class JobLimitsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limits: dict[str, Any]
+
+
 class GpuRefPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -460,6 +473,7 @@ BROKER_REQUESTS = Registry(
         "lease.release": LeaseIdPayload,
         "lease.reclaim": LeaseReclaimPayload,
         "lease.heartbeat": LeaseHeartbeatPayload,
+        "job.limits": JobLimitsRequestPayload,
         "gpus": EmptyPayload,
         "queue": EmptyPayload,
         "limits": EmptyPayload,
@@ -662,6 +676,7 @@ BROKER_RESPONSES = Registry(
         "gpus.view": GpusViewPayload,
         "queue.view": QueueViewPayload,
         "limits.view": LimitsViewPayload,
+        "job.limits": JobLimitsPayload,
         "admin.ok": AdminOkPayload,
         "admin.reload.result": ReloadResultPayload,
         "admin.status.view": AdminStatusPayload,

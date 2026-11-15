@@ -105,6 +105,21 @@ def wrapper_command(
     return argv
 
 
+def _oom_kills() -> int:
+    """OOM kills recorded in this process's own cgroup (cgroup v2), or 0 if unknown."""
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as fh:
+            path = next(line.split("::", 1)[1].strip() for line in fh if line.startswith("0::"))
+        with open(f"/sys/fs/cgroup{path}/memory.events", encoding="utf-8") as fh:
+            for line in fh:
+                key, _, value = line.partition(" ")
+                if key == "oom_kill":
+                    return int(value)
+    except (OSError, StopIteration, ValueError):
+        pass
+    return 0
+
+
 def _usage_error(message: str) -> int:
     print(f"gpu-run wrapper: {message}", file=sys.stderr)
     return 2
@@ -205,6 +220,10 @@ def wrapper_main(argv: list[str] | None = None) -> int:
         "term_signal": result.term_signal,
         "finished_at": _utc_now(),
     }
+    if result.term_signal == signal.SIGKILL and _oom_kills() > 0:
+        # The kernel killed it for exceeding the scope's MemoryMax. Only we can
+        # tell: the scope is collected the moment this wrapper exits.
+        payload["oom_kill"] = True
     _atomic_write_json(result_path, payload)
     return 0
 

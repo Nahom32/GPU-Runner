@@ -12,13 +12,15 @@ its PID, its start time, and the host boot ID (spec ``§7``).
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import psutil
 
@@ -211,3 +213,94 @@ def stop_job_process(
             time.sleep(poll_interval)
 
     return not process_group_exists(pid)
+
+# ---------------------------------------------------------------------------
+# systemd scopes (spec section 5.5)
+
+
+@dataclass(frozen=True)
+class ScopeSupport:
+    """Whether jobs can run in transient systemd user scopes, and why not if they cannot."""
+
+    available: bool
+    reason: str
+    systemd_run: str | None = None
+    systemctl: str | None = None
+
+
+def detect_scope_support(
+    *,
+    platform: str = sys.platform,
+    which: Callable[[str], str | None] = shutil.which,
+    uid: int | None = None,
+    env: Mapping[str, str] | None = None,
+    exists: Callable[[str], bool] = os.path.exists,
+    read: Callable[[str], str] = lambda path: Path(path).read_text(),
+) -> ScopeSupport:
+    """Check for systemd, a running user manager, and delegated cpu/memory controllers."""
+    if not platform.startswith("linux"):
+        return ScopeSupport(False, "systemd scopes need Linux")
+    systemd_run, systemctl = which("systemd-run"), which("systemctl")
+    if not systemd_run or not systemctl:
+        return ScopeSupport(False, "systemd-run is not installed")
+    environment = os.environ if env is None else env
+    runtime = environment.get("XDG_RUNTIME_DIR")
+    if not runtime or not exists(f"{runtime}/systemd"):
+        return ScopeSupport(False, "no systemd user manager is running for this user (enable lingering?)")
+    user = os.getuid() if uid is None else uid
+    controllers_file = f"/sys/fs/cgroup/user.slice/user-{user}.slice/user@{user}.service/cgroup.controllers"
+    try:
+        controllers = set(read(controllers_file).split())
+    except OSError:
+        return ScopeSupport(False, "cgroup v2 is not available for user services")
+    missing = sorted({"cpu", "memory"} - controllers)
+    if missing:
+        return ScopeSupport(
+            False,
+            f"the {' and '.join(missing)} cgroup controller(s) are not delegated to user services",
+        )
+    return ScopeSupport(True, "systemd user scopes with cpu and memory delegation", systemd_run, systemctl)
+
+
+def scope_unit_name(job_id: str) -> str:
+    return f"gpu-run-{job_id}.scope"
+
+
+def scope_command(support: ScopeSupport, job_id: str, argv: Sequence[str], limits: Mapping[str, Any]) -> list[str]:
+    """Wrap *argv* so it runs in its own transient scope carrying the lease's limits.
+
+    ``systemd-run --scope`` registers the scope and then execs the command, so
+    the job keeps its PID and its process group. The cgroup also catches
+    children that leave the process group with ``setsid``.
+    """
+    command = [
+        str(support.systemd_run),
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--unit={scope_unit_name(job_id)}",
+    ]
+    memory = limits.get("max_memory_bytes")
+    if memory:
+        command += ["-p", f"MemoryMax={int(memory)}", "-p", "MemorySwapMax=0"]
+    cpus = limits.get("max_cpus")
+    if cpus:
+        command += ["-p", f"CPUQuota={round(float(cpus) * 100):d}%"]
+    return [*command, "--", *argv]
+
+
+def kill_scope(support: ScopeSupport, unit: str, sig: signal.Signals) -> None:
+    """Signal every process in a scope (best effort)."""
+    if not support.available or not support.systemctl:
+        return
+    try:
+        subprocess.run(
+            [support.systemctl, "--user", "kill", f"--signal={sig.name}", "--kill-whom=all", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass

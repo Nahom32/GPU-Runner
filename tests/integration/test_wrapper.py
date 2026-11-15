@@ -168,3 +168,23 @@ def test_shell_flag_inside_the_command_is_not_a_wrapper_option(tmp_path):
 def test_result_option_after_separator_is_not_parsed(tmp_path):
     code = wrapper_main(["--", PYTHON, "--result", str(tmp_path / "x.json")])
     assert code == 2
+
+
+def test_a_kernel_oom_kill_is_recorded(tmp_path, monkeypatch):
+    from gpu_run import wrapper
+
+    monkeypatch.setattr(wrapper, "_oom_kills", lambda: 1)
+    result_path = tmp_path / "exit.json"
+    wrapper_main(["--result", str(result_path), "--", PYTHON, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"])
+    result = read_exit_result(result_path)
+    assert result["term_signal"] == 9
+    assert result["oom_kill"] is True
+
+
+def test_an_ordinary_sigkill_is_not_an_oom_kill(tmp_path, monkeypatch):
+    from gpu_run import wrapper
+
+    monkeypatch.setattr(wrapper, "_oom_kills", lambda: 0)
+    result_path = tmp_path / "exit.json"
+    wrapper_main(["--result", str(result_path), "--", PYTHON, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"])
+    assert "oom_kill" not in read_exit_result(result_path)
