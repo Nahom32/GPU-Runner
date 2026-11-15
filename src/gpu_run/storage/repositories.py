@@ -300,6 +300,34 @@ class Repository:
         ).fetchall()
         return [row[0] for row in rows]
 
+    # ---- metrics ----
+
+    def add_metric_sample(self, job_id: str | None, *, sampled_at: str, cpu_percent: float,
+                          rss_bytes: int, processes: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO metric_samples (job_id, sampled_at, attribution, cpu_percent, rss_bytes, processes) "
+                "VALUES (?, ?, 'job', ?, ?, ?)",
+                (job_id, sampled_at, cpu_percent, rss_bytes, processes),
+            )
+
+    def metric_samples(self, job_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        """The most recent *limit* samples of a job, oldest first."""
+        rows = self._conn.execute(
+            "SELECT sampled_at, cpu_percent, rss_bytes, processes FROM ("
+            "  SELECT * FROM metric_samples WHERE job_id = ? ORDER BY sampled_at DESC, id DESC LIMIT ?"
+            ") ORDER BY sampled_at, id",
+            (job_id, limit),
+        ).fetchall()
+        return [
+            {"sampled_at": r[0], "cpu_percent": r[1] or 0.0, "rss_bytes": r[2] or 0, "processes": r[3] or 0}
+            for r in rows
+        ]
+
+    def prune_metric_samples(self, before: str) -> int:
+        with self._conn:
+            return self._conn.execute("DELETE FROM metric_samples WHERE sampled_at < ?", (before,)).rowcount
+
     # ---- notification outbox ----
 
     def insert_delivery(

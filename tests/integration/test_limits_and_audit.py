@@ -54,7 +54,7 @@ def test_limits_view_reports_effective_values_and_their_sources(start_broker, li
     assert limits["Default time limit"] == ("12h 00m", "defaults")
     assert limits["Memory per job"] == ("32.0 GiB", "defaults")
     assert limits["CPUs per job"] == ("16", "users.alice")
-    assert limits["GPU memory per job"] == ("unlimited", "defaults")
+    assert limits["GPU memory per GPU"] == ("unlimited", "defaults")
     assert [(c.name, c.value) for c in view.group_caps] == [("nlp-lab", "3 GPUs at once, combined")]
     assert (view.held_gpus, view.queued_requests) == (1, 0)
 

@@ -185,6 +185,7 @@ def test_registry_covers_the_cli_command_surface():
         "stop",
         "kill",
         "retry",
+        "metrics",
     }
 
 

@@ -19,6 +19,7 @@ import logging
 import os
 import signal
 import socket
+import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from gpu_run.broker import identity as identity_module
-from gpu_run.broker import enforcement
+from gpu_run.broker import enforcement, policing
 from gpu_run.broker.config import BrokerConfig, BrokerConfigError, load_broker_config
 from gpu_run.broker.policy import DEFAULT_POLICY, Policy, PolicyError, load_policy
 from gpu_run.broker.resolution import EffectiveLimits, resolve
@@ -122,6 +123,10 @@ class Broker:
         self._waiting: dict[str, str] = {}
         self._pushed_positions: dict[int, dict[str, int]] = {}
         self._next_inventory = 0.0
+        self._next_policing = 0.0
+        self._next_prune = 0.0
+        self._unleased: dict[str, list[str]] = {}
+        self._stops_sent: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
     # ------------------------------------------------------------------
@@ -337,6 +342,8 @@ class Broker:
             return "queue.view", {"requests": self._queue_views()}
         if kind == "limits":
             return "limits.view", self._limits_view(conn.identity)
+        if kind == "metrics":
+            return self._job_metrics(conn.identity, p.job_id, p.limit)
         if kind == "hello":
             return self._hello(conn)
         if not conn.supervisor:
@@ -358,6 +365,17 @@ class Broker:
         if kind == "lease.heartbeat":
             self._heartbeat(conn, p.lease_ids)
             return "ok", {}
+        if kind == "job.limits":
+            # Limits for a CPU-only job, which needs no lease but is still capped.
+            limits = self._limits(conn.identity)
+            try:
+                walltime = enforcement.check_request(
+                    conn.identity, limits, gpus=0, gpu_uuids=None,
+                    walltime_seconds=p.walltime_seconds, slots=self._slots(),
+                )
+            except enforcement.Denied as exc:
+                raise RequestError("request_denied", str(exc)) from exc
+            return "job.limits", {"limits": enforcement.lease_limits(limits, walltime)}
         raise RequestError("protocol", f"unhandled message {kind!r}")
 
     def _limits_view(self, who: Identity) -> dict[str, Any]:
@@ -382,7 +400,7 @@ class Broker:
             ("Default time limit", duration(limits.default_walltime_seconds), src["default_walltime"]),
             ("Memory per job", size(limits.max_memory_bytes), src["max_memory"]),
             ("CPUs per job", "unlimited" if limits.max_cpus is None else f"{limits.max_cpus:g}", src["max_cpus"]),
-            ("GPU memory per job", size(limits.max_gpu_memory_bytes), src["max_gpu_memory"]),
+            ("GPU memory per GPU", size(limits.max_gpu_memory_bytes), src["max_gpu_memory"]),
             ("Over GPU memory", limits.gpu_memory_action, src["gpu_memory_action"]),
         ]
         live = [lease for lease in self.store.live_leases() if lease["uid"] == who.uid]
@@ -1070,6 +1088,7 @@ class Broker:
                 "drained": gpu["drained"],
                 "memory_total": gpu["memory_bytes"] or None,
             }
+            view["unleased"] = self._unleased.get(gpu["uuid"], [])
             if lease is not None:
                 view.update(
                     holder=lease["username"],
@@ -1108,6 +1127,14 @@ class Broker:
             self._next_inventory = time.monotonic() + self.inventory_interval
             self._sync_inventory()
         self._check_leases()
+        if time.monotonic() >= self._next_policing:
+            self._next_policing = time.monotonic() + self.config.monitoring.interval_seconds
+            self._police()
+            self._sample_gpus()
+        if time.monotonic() >= self._next_prune:
+            self._next_prune = time.monotonic() + 3600
+            cutoff = self.clock() - self.config.monitoring.retention_seconds
+            self.store.prune_gpu_samples(datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat())
         self._kick()
 
     def _sync_inventory(self) -> None:
@@ -1165,6 +1192,117 @@ class Broker:
                 changed = True
         if changed:
             self._kick()
+
+    def _police(self) -> None:
+        """Report unleased GPU use and enforce per-GPU memory limits (spec section 5.8)."""
+        processes: dict[str, list] = {}
+        for gpu in self.store.gpus():
+            if not gpu["present"]:
+                continue
+            try:
+                processes[gpu["uuid"]] = self.gpus.processes(gpu["uuid"])
+            except GpuUnavailable:
+                continue  # never let a sampling failure affect a job or a lease
+        holders = {
+            uuid: lease
+            for lease in self.store.live_leases()
+            if lease["state"] in ("ACTIVE", "ORPHANED")
+            for uuid in lease["gpu_uuids"]
+        }
+        indices = {g["uuid"]: g["gpu_index"] for g in self.store.gpus()}
+        violations = policing.find_violations(
+            processes, holders, pid_owner=self._pid_owner,
+            username=lambda uid: self._lookup_identity(uid).username,
+        )
+        unleased: dict[str, list[str]] = {}
+        for v in violations:
+            if v.kind == "unleased":
+                unleased.setdefault(v.gpu_uuid, []).append(f"{v.username} (pid {v.pid})")
+                self._record_once(
+                    {
+                        "type": "UNLEASED_GPU_USE",
+                        "dedupe_key": f"{v.gpu_uuid}:{v.pid}",
+                        "actor_uid": v.uid,
+                        "actor_username": v.username,
+                        "payload": {"gpu_uuid": v.gpu_uuid, "gpu_index": indices.get(v.gpu_uuid),
+                                    "pid": v.pid, "gpu_memory_used": v.used_memory},
+                    }
+                )
+            else:
+                self._memory_violation(v, holders[v.gpu_uuid], indices.get(v.gpu_uuid))
+        self._unleased = unleased
+
+    def _sample_gpus(self) -> None:
+        """Record every present GPU's state, attributed to the lease holding it (if any)."""
+        holders = {
+            uuid: lease["id"]
+            for lease in self.store.live_leases()
+            if lease["state"] in ("ACTIVE", "ORPHANED")
+            for uuid in lease["gpu_uuids"]
+        }
+        now = _utc_now()
+        rows = []
+        for gpu in self.store.gpus():
+            if not gpu["present"]:
+                continue
+            try:
+                sample = self.gpus.sample(gpu["uuid"])
+            except GpuUnavailable:
+                continue
+            rows.append(
+                {
+                    "gpu_uuid": gpu["uuid"],
+                    "sampled_at": now,
+                    "lease_id": holders.get(gpu["uuid"]),
+                    "utilization_percent": sample.utilization_percent,
+                    "memory_used": sample.memory_used,
+                    "memory_total": sample.memory_total,
+                    "temperature_c": sample.temperature_c,
+                    "power_watts": sample.power_watts,
+                }
+            )
+        if rows:
+            self.store.add_gpu_samples(rows)
+
+    def _job_metrics(self, who: Identity, job_id: str, limit: int) -> tuple[str, dict[str, Any]]:
+        leases = self.store.leases_for_job(job_id)
+        if not leases:
+            raise RequestError("not_found", f"the broker has no GPU record of job {job_id!r}")
+        if any(lease["uid"] != who.uid for lease in leases) and not self._is_admin(who):
+            raise RequestError("forbidden", f"job {job_id} belongs to another user")
+        samples = self.store.gpu_samples_for_job(job_id, limit=limit)
+        fields = ("gpu_uuid", "gpu_index", "sampled_at", "utilization_percent", "memory_used",
+                  "memory_total", "temperature_c", "power_watts")
+        return "gpu.metrics", {"samples": [{key: sample[key] for key in fields} for sample in samples]}
+
+    def _memory_violation(self, v: policing.Violation, lease: dict[str, Any], index: int | None) -> None:
+        self._record_once(
+            {
+                "type": "POLICY_VIOLATION",
+                "dedupe_key": f"{lease['id']}:{v.gpu_uuid}:gpu_memory",
+                "actor_uid": v.uid,
+                "actor_username": v.username,
+                "lease_id": lease["id"],
+                "payload": {"rule": "max_gpu_memory", "action": v.action, "job_id": lease["job_ref"],
+                            "gpu_index": index, "used": v.used_memory, "limit": v.limit},
+            }
+        )
+        if v.action == "kill" and lease["id"] not in self._stops_sent:
+            if self.send_stop(lease["uid"], lease["job_ref"], "policy_violation"):
+                self._stops_sent.add(lease["id"])
+                self.store.set_pending(lease["id"], "policy_violation")
+                log.warning("stopping job %s of %s: GPU memory %d over its limit %d",
+                            lease["job_ref"], lease["username"], v.used_memory, v.limit)
+            else:
+                log.warning("job %s of %s is over its GPU memory limit, but its supervisor is not connected",
+                            lease["job_ref"], lease["username"])
+
+    def _record_once(self, event: dict[str, Any]) -> None:
+        """Record an audit event unless one with the same dedupe key exists."""
+        try:
+            self.store.record_event(event)
+        except sqlite3.IntegrityError:
+            pass
 
     def _holder_processes(self, lease: dict[str, Any]) -> list[int] | None:
         """PIDs owned by the lease holder on its GPUs, or None if NVML cannot tell."""

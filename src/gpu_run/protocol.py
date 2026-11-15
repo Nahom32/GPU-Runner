@@ -152,6 +152,13 @@ class RetryPayload(BaseModel):
     env: dict[str, str] = {}
 
 
+class MetricsRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    limit: int = Field(default=500, ge=1, le=10000)
+
+
 SUPERVISOR_REQUESTS = Registry(
     "supervisor requests",
     {
@@ -163,6 +170,7 @@ SUPERVISOR_REQUESTS = Registry(
         "stop": StopPayload,
         "kill": KillPayload,
         "retry": RetryPayload,
+        "metrics": MetricsRequestPayload,
     },
 )
 
@@ -201,6 +209,7 @@ class JobView(BaseModel):
     parent_job_id: str | None = None
     queue_position: int | None = None
     waiting_reason: str | None = None
+    scope_unit: str | None = None
     stdout_path: str
     stderr_path: str
 
@@ -243,6 +252,22 @@ class LogEndPayload(BaseModel):
     state: str
 
 
+class ProcessSampleView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sampled_at: str
+    cpu_percent: float
+    rss_bytes: int
+    processes: int
+
+
+class MetricsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job: JobView
+    samples: list[ProcessSampleView]
+
+
 SUPERVISOR_RESPONSES = Registry(
     "supervisor responses",
     {
@@ -252,6 +277,7 @@ SUPERVISOR_RESPONSES = Registry(
         "jobs": JobsPayload,
         "log_chunk": LogChunkPayload,
         "log_end": LogEndPayload,
+        "metrics": MetricsPayload,
     },
 )
 
@@ -437,6 +463,18 @@ class EmptyPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class JobLimitsRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    walltime_seconds: float | None = Field(default=None, gt=0)
+
+
+class JobLimitsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limits: dict[str, Any]
+
+
 class GpuRefPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -460,6 +498,8 @@ BROKER_REQUESTS = Registry(
         "lease.release": LeaseIdPayload,
         "lease.reclaim": LeaseReclaimPayload,
         "lease.heartbeat": LeaseHeartbeatPayload,
+        "job.limits": JobLimitsRequestPayload,
+        "metrics": MetricsRequestPayload,
         "gpus": EmptyPayload,
         "queue": EmptyPayload,
         "limits": EmptyPayload,
@@ -544,6 +584,7 @@ class GpuView(BaseModel):
     utilization_percent: float | None = None
     memory_used: int | None = None
     memory_total: int | None = None
+    unleased: list[str] = []  # "bob (pid 81234)": processes on this GPU without a lease for it
 
 
 class QueueView(BaseModel):
@@ -646,6 +687,25 @@ class LimitsViewPayload(BaseModel):
     queued_requests: int
 
 
+class GpuSampleView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gpu_uuid: str
+    gpu_index: int | None = None
+    sampled_at: str
+    utilization_percent: float | None = None
+    memory_used: int | None = None
+    memory_total: int | None = None
+    temperature_c: float | None = None
+    power_watts: float | None = None
+
+
+class GpuMetricsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    samples: list[GpuSampleView]
+
+
 BROKER_RESPONSES = Registry(
     "broker responses",
     {
@@ -662,6 +722,8 @@ BROKER_RESPONSES = Registry(
         "gpus.view": GpusViewPayload,
         "queue.view": QueueViewPayload,
         "limits.view": LimitsViewPayload,
+        "job.limits": JobLimitsPayload,
+        "gpu.metrics": GpuMetricsPayload,
         "admin.ok": AdminOkPayload,
         "admin.reload.result": ReloadResultPayload,
         "admin.status.view": AdminStatusPayload,

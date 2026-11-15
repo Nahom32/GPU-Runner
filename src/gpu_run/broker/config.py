@@ -60,11 +60,36 @@ class SchedulingSection(BaseModel):
         return parse_duration(self.reserve_after)
 
 
+class MonitoringSection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    interval: str = "10s"  # how often GPUs are sampled and policed
+    retention: str = "14d"  # how long GPU samples are kept
+
+    @field_validator("interval", "retention")
+    @classmethod
+    def _duration(cls, value: str) -> str:
+        try:
+            parse_duration(value)
+        except DurationError as exc:
+            raise ValueError(str(exc)) from exc
+        return value
+
+    @property
+    def interval_seconds(self) -> float:
+        return parse_duration(self.interval)
+
+    @property
+    def retention_seconds(self) -> float:
+        return parse_duration(self.retention)
+
+
 class BrokerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     broker: BrokerSection = BrokerSection()
     scheduling: SchedulingSection = SchedulingSection()
+    monitoring: MonitoringSection = MonitoringSection()
 
     def socket_path(self) -> Path:
         return Path(self.broker.socket_path)

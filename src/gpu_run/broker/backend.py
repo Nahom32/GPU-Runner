@@ -112,6 +112,10 @@ class LocalBackend(_Callbacks):
                       preempted_from: str | None = None) -> None:
         self.local.request(job_id, gpus=gpus, gpu_ids=gpu_ids, walltime_seconds=walltime_seconds)
 
+    async def job_limits(self, walltime_seconds: float | None) -> dict[str, Any] | None:
+        """Single-user mode has no policy: only the requested walltime applies."""
+        return {"walltime_seconds": walltime_seconds} if walltime_seconds else {}
+
     def cancel(self, job_id: str) -> None:
         self.local.cancel(job_id)
 
@@ -366,6 +370,20 @@ class RemoteBackend(_Callbacks):
             self._granted(reply.payload)
         elif reply.type == "lease.queued" and reply.payload.position is not None:
             self._positions[job_id] = reply.payload.position
+
+    async def job_limits(self, walltime_seconds: float | None) -> dict[str, Any] | None:
+        """The policy's limits for a CPU-only job, or None if the broker cannot be asked."""
+        if not self._ready:
+            return None
+        try:
+            reply = await self._call("job.limits", {"walltime_seconds": walltime_seconds})
+        except BrokerUnavailable:
+            return None
+        except _BrokerError as exc:
+            if exc.code == "request_denied":
+                raise LeaseDenied(exc.message) from exc
+            return None
+        return dict(reply.payload.limits)
 
     def cancel(self, job_id: str) -> None:
         self._positions.pop(job_id, None)
