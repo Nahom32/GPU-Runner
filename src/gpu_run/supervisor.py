@@ -34,6 +34,7 @@ import psutil
 from gpu_run.broker.local import Lease, LeaseDenied, LocalBroker
 from gpu_run.config import Config, ConfigError, collect_secrets, load_config, redact
 from gpu_run.ids import new_id
+from gpu_run.logrotate import rotate_if_needed
 from gpu_run.lifecycle import (
     CANCELLATION_REASONS,
     FAILURE_REASONS,
@@ -67,6 +68,7 @@ from gpu_run.wrapper import RESULT_FILENAME, read_exit_result, wrapper_command
 log = logging.getLogger("gpu_run.supervisor")
 
 DEFAULT_POLL_INTERVAL_SECONDS = 0.2
+DEFAULT_ROTATE_INTERVAL_SECONDS = 5.0
 FOLLOW_INTERVAL_SECONDS = 0.2
 # Raw bytes per log frame. JSON escaping can grow text up to 6x (control
 # characters become \u00XX), so 8 KiB stays well inside MAX_FRAME_BYTES.
@@ -130,11 +132,14 @@ class Supervisor:
         *,
         broker: LocalBroker,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        rotate_interval: float = DEFAULT_ROTATE_INTERVAL_SECONDS,
         environ: dict[str, str] | None = None,
     ) -> None:
         self.config = config
         self.broker = broker
         self.poll_interval = poll_interval
+        self.rotate_interval = rotate_interval
+        self._next_rotation = 0.0
         self._secrets = collect_secrets(config, environ)
         self._repo: Repository | None = None
         self._stack = contextlib.ExitStack()
@@ -565,7 +570,28 @@ class Supervisor:
                 self._check_watches()
             except Exception:
                 log.exception("error while checking job processes")
+            if time.monotonic() >= self._next_rotation:
+                self._next_rotation = time.monotonic() + self.rotate_interval
+                try:
+                    self._rotate_logs()
+                except Exception:
+                    log.exception("error while rotating job logs")
             await asyncio.sleep(self.poll_interval)
+
+    def _rotate_logs(self) -> None:
+        """Rotate the logs of running jobs that grew past the configured size."""
+        limits = self.config.logs
+        for job_id in list(self._watches):
+            job_dir = self.config.jobs_dir() / job_id
+            for name in ("stdout.log", "stderr.log"):
+                try:
+                    rotate_if_needed(
+                        job_dir / name,
+                        max_bytes=limits.max_bytes,
+                        backup_count=limits.backup_count,
+                    )
+                except OSError as exc:
+                    log.warning("could not rotate %s for job %s: %s", name, job_id, exc)
 
     def _check_watches(self) -> None:
         now = time.monotonic()

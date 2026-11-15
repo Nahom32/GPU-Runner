@@ -544,3 +544,32 @@ def test_shutdown_leaves_running_jobs_alone(start_supervisor, client, state_dir)
     runner.stop()
     assert process_alive(pid)
     assert not (state_dir / "supervisor.sock").exists()
+
+
+# ---- log rotation ----
+
+
+def test_running_job_logs_are_rotated(start_supervisor, make_config, client, state_dir):
+    from gpu_run.config import LogConfig
+
+    config = make_config()
+    config.logs = LogConfig(max_bytes=2000, backup_count=2)
+    start_supervisor(config, rotate_interval=0.05)
+    code = (
+        "import time\n"
+        "for i in range(60):\n"
+        "    print(f'{i:04d} ' + 'x' * 95, flush=True)\n"
+        "    time.sleep(0.02)\n"
+    )
+    job = wait_for_state(client, submit(client, code).id, "SUCCEEDED", timeout=30)
+
+    job_dir = state_dir / "jobs" / job.id
+    backups = sorted(job_dir.glob("stdout.log.*"))
+    assert 1 <= len(backups) <= 2
+    assert not (job_dir / "stdout.log.3").exists()
+    for path in [job_dir / "stdout.log", *backups]:
+        assert b"\x00" not in path.read_bytes()
+    # Rotation may land just after the last write, leaving the live file empty.
+    newest_first = [job_dir / "stdout.log", job_dir / "stdout.log.1"]
+    lines = next(p.read_text().splitlines() for p in newest_first if p.read_text())
+    assert lines[-1].startswith("0059 ")
