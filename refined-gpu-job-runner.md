@@ -198,7 +198,7 @@ The supervisor runs as the user, as a systemd user service. It owns that user's 
 - obeying broker instructions to stop a job (admin kill, preemption, policy violation); and
 - draining the user's notification outbox.
 
-CPU-only jobs (`--gpus 0`) skip the broker entirely and start immediately, though CPU/RAM limits still apply.
+CPU-only jobs (`--gpus 0`) need no lease and start immediately. CPU/RAM and time limits still apply: at submit the supervisor asks the broker for the user's limits (`job.limits`). If the broker is unreachable, the job runs with only its requested time limit.
 
 ### 5.4 GPU broker
 
@@ -223,7 +223,8 @@ The supervisor starts each job with:
 - `CUDA_VISIBLE_DEVICES` set to the leased **GPU UUIDs**, never bare indices, so that CUDA and NVML device ordering can never disagree;
 - `GPU_RUN_JOB_ID` and `GPU_RUN_LEASE_ID` for the job's own use;
 - stdout and stderr opened as files and handed directly to the child, so Python is never in the output path; and
-- a transient systemd user scope (`gpu-run-<job-id>.scope`) carrying `MemoryMax`, `CPUQuota`, and `TasksMax`. If the host does not delegate those cgroup controllers to user managers, the job falls back to a plain process group and `doctor` warns that CPU/RAM limits are not enforced.
+- a transient systemd user scope (`gpu-run-<job-id>.scope`) carrying `MemoryMax` (with `MemorySwapMax=0`, so the limit cannot be dodged by swapping) and `CPUQuota`. If the host has no systemd user manager, or does not delegate the `cpu` and `memory` cgroup controllers to it, the job falls back to a plain process group. The supervisor logs why, a job whose CPU or memory limits cannot be applied gets a `LIMITS_NOT_ENFORCED` event, and `gpu-run status` shows whether its limits are enforced. `jobs.systemd_scopes = "never"` turns scopes off. (A process-count limit, `TasksMax`, has no policy field yet.)
+- A kernel OOM kill inside the scope is detected by the wrapper, which reads its own cgroup's `memory.events` before exiting. The scope is collected as soon as its last process exits, so nothing else could read it. The job ends `FAILED` as a `policy_violation`.
 
 `stop` sends `SIGTERM` to every process in the scope (or the process group), waits for the grace period, then sends `SIGKILL`. A scope is the preferred kill target because a child that calls `setsid` cannot leave it.
 
@@ -260,12 +261,12 @@ Requests that can never be satisfied are refused before a lease record exists, s
 
 ### 5.8 Policing
 
-At the monitoring interval, the broker lists compute processes on every GPU through NVML and maps each PID to its owning user through `/proc`.
+At the monitoring interval (`[monitoring] interval` in `broker.toml`), the broker lists compute processes on every GPU through NVML and maps each PID to its owning user through `/proc`. Each unleased process is recorded once, and `gpu-run gpus` shows it on its GPU. Processes whose owner cannot be found are skipped, and an NVML failure skips the pass without affecting any job or lease.
 
 | Condition                                              | Default action                                                    |
 | ------------------------------------------------------ | ----------------------------------------------------------------- |
 | Process on a GPU its owner has no lease on             | `UNLEASED_GPU_USE` event, admin alert, shown in `gpu-run gpus`    |
-| Lease's GPU memory above its `max_gpu_memory`          | `POLICY_VIOLATION` event; `warn` or `kill`, set per policy        |
+| Holder's processes on one GPU above `max_gpu_memory`   | `POLICY_VIOLATION` event (once per lease and GPU); `warn`, or `kill` (the owner's supervisor stops the job, which ends `FAILED`) |
 | Job exceeds its wall-clock limit (enforced by the supervisor) | `JOB_TIMED_OUT` event; graceful stop, job ends `FAILED`    |
 
 In cooperative mode, the broker cannot signal other users' processes. To kill, it instructs the owning supervisor over the lease connection. If that supervisor is unreachable, the broker alerts the admin instead.
@@ -274,7 +275,7 @@ In cooperative mode, the broker cannot signal other users' processes. To kill, i
 
 Each supervisor samples its own jobs' process trees (CPU, RSS). The broker samples per-device GPU utilization, memory, temperature, and power, plus per-process GPU memory. `gpu-run metrics` combines both.
 
-GPU-to-job attribution goes through the lease: device metrics on leased GPUs are attributed to the leaseholder's job. Per-process figures are only presented as exact when a matching PID is observed. Metrics retention is bounded.
+GPU-to-job attribution goes through the lease: device metrics on leased GPUs are attributed to the leaseholder's job, and because leases are exclusive, `gpu-run metrics` presents them as whole-GPU readings. Only the job's owner or an admin may read a job's GPU metrics. Retention is bounded on both sides (`monitor.retention_days` in the user config, `[monitoring] retention` in `broker.toml`), pruned at startup and hourly. A failed sample is skipped and never affects a job or a lease.
 
 ### 5.10 Events and notifications
 
@@ -282,7 +283,7 @@ Events are immutable facts with a stable deduplication key. Each daemon stores i
 
 Supervisor events (sent to the job's owner):
 
-- `JOB_QUEUED`, `JOB_STARTED`, `JOB_SUCCEEDED`, `JOB_FAILED`, `JOB_CANCELLED`, `JOB_LOST`, `JOB_TIMED_OUT`, `JOB_PREEMPTED`
+- `JOB_QUEUED`, `JOB_STARTED`, `JOB_SUCCEEDED`, `JOB_FAILED`, `JOB_CANCELLED`, `JOB_LOST`, `JOB_TIMED_OUT`, `JOB_PREEMPTED`, `LIMITS_NOT_ENFORCED`
 - `NOTIFICATION_FAILED`
 
 Broker events (audit trail and admin alerts):
@@ -326,7 +327,7 @@ max_walltime = "24h"
 default_walltime = "12h"
 max_memory = "32G"            # CPU RAM per job (systemd scope)
 max_cpus = 8                  # CPUQuota = 800%
-max_gpu_memory = "none"       # per-lease GPU memory cap; "none" or a size
+max_gpu_memory = "none"       # GPU memory cap for one job on one GPU; "none" or a size
 gpu_memory_action = "warn"    # warn | kill
 
 [groups.nlp-lab]
@@ -534,6 +535,10 @@ heartbeat_interval = "10s"
 lease_ttl = "120s"
 reserve_after = "6h"          # starvation guard
 max_queued = 4                # per user, until the policy file overrides it
+
+[monitoring]
+interval = "10s"              # GPU sampling and policing
+retention = "14d"             # how long GPU samples are kept
 ```
 
 `GPU_BROKER_FAKE_GPUS=N` makes the broker serve N fake GPUs. It is for development and tests on hosts without NVIDIA GPUs, and the broker logs a warning when it is set.
@@ -574,11 +579,11 @@ Both sockets use the existing versioned, newline-delimited JSON framing: 64 KiB 
 
 CLI → supervisor: `ping`, `submit`, `list`, `status`, `logs`, `stop`, `kill`, `retry`, `metrics`.
 
-Supervisor → broker: `hello` (answered by `welcome` with the caller's identity and the heartbeat timing), `lease.check`, `lease.request`, `lease.cancel`, `lease.heartbeat`, `lease.reclaim`, `lease.release`. One supervisor connection per user.
+Supervisor → broker: `hello` (answered by `welcome` with the caller's identity and the heartbeat timing), `lease.check`, `lease.request`, `lease.cancel`, `lease.heartbeat`, `lease.reclaim`, `lease.release`, `job.limits` (limits for a CPU-only job). One supervisor connection per user.
 
 Broker → supervisor (replies, or pushed on the persistent connection): `lease.queued`, `lease.granted`, `lease.reclaimed`, `lease.lost`, `lease.denied`, `queue.positions`, `job.stop` (with a reason: `admin_kill`, `preempted`, `policy_violation`), `error`. A `lease.request` for a preempted job's copy names the job it replaces (`preempted_from`), which sets its place in the queue.
 
-CLI → broker: `gpus`, `queue`, `limits`, and `admin.*` (status, reload, drain, undrain, kill, preempt, audit). `admin policy check` is offline and never contacts the broker.
+CLI → broker: `gpus`, `queue`, `limits`, `metrics` (a job's GPU samples), and `admin.*` (status, reload, drain, undrain, kill, preempt, audit). `admin policy check` is offline and never contacts the broker.
 
 ## 13. Technology choices
 
