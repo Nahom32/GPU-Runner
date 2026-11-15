@@ -74,6 +74,8 @@ from gpu_run.protocol import (
 )
 from gpu_run import recovery
 from gpu_run.events import models as events
+from gpu_run.notifications.base import Provider
+from gpu_run.notifications.outbox import Outbox
 from gpu_run.storage.repositories import Repository
 from gpu_run.wrapper import RESULT_FILENAME, read_exit_result, wrapper_command
 
@@ -163,6 +165,8 @@ class Supervisor:
         rotate_interval: float = DEFAULT_ROTATE_INTERVAL_SECONDS,
         db_busy_timeout_ms: int | None = None,
         scope_support: ScopeSupport | None = None,
+        notification_providers: dict[str, Provider] | None = None,
+        outbox_interval: float = 1.0,
         environ: dict[str, str] | None = None,
     ) -> None:
         self.config = config
@@ -178,6 +182,10 @@ class Supervisor:
         self.rotate_interval = rotate_interval
         self._sampler = ProcessTreeSampler()
         self._granting_now: str | None = None
+        self._providers: dict[str, Provider] = dict(notification_providers or {})
+        self.outbox_interval = outbox_interval
+        self._outbox: Outbox | None = None
+        self._outbox_task: asyncio.Task | None = None
         self._next_sample = 0.0
         self._next_prune = 0.0
         self._db_options = {} if db_busy_timeout_ms is None else {"busy_timeout_ms": db_busy_timeout_ms}
@@ -218,12 +226,23 @@ class Supervisor:
             Repository.open(self.config.database_path(), **self._db_options)
         )
         self._repo.event_hook = self._on_event
+        self._outbox = Outbox(
+            self._repo.connection,
+            events_table="events",
+            providers=self._providers,
+            max_attempts=self.config.notifications.max_attempts,
+            secrets=self._secrets,
+            on_dead=self._notification_dead,
+        )
+        self._outbox.recover()
         await self._recover()
         await self._listen(socket_path)
         await self.broker.start()
         if not self.scopes.available:
             log.warning("jobs will run without CPU and memory limits: %s", self.scopes.reason)
         self._poll_task = asyncio.create_task(self._poll_loop(), name="gpu-run-poller")
+        if self._providers:
+            self._outbox_task = asyncio.create_task(self._outbox_loop(), name="gpu-run-outbox")
         log.info("supervisor listening on %s", socket_path)
 
     def request_shutdown(self) -> None:
@@ -236,7 +255,7 @@ class Supervisor:
             self._server = None
             with contextlib.suppress(OSError):
                 self.config.socket_path().unlink()
-        tasks = [task for task in (self._poll_task, *self._client_tasks) if task is not None]
+        tasks = [task for task in (self._poll_task, self._outbox_task, *self._client_tasks) if task is not None]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -371,7 +390,30 @@ class Supervisor:
         return events.redact_payload(payload, self._secrets), self._providers_for(event_type, payload)
 
     def _providers_for(self, event_type: str, payload: dict[str, Any]) -> list[str]:
-        return []
+        if not self._providers or event_type == "NOTIFICATION_FAILED":
+            return []
+        if event_type not in self.config.notifications.enabled_events:
+            return []
+        if event_type == "JOB_STARTED" and not payload.get("waited"):
+            return []  # only news when the job had to wait for its GPUs
+        return sorted(self._providers)
+
+    async def _outbox_loop(self) -> None:
+        while True:
+            try:
+                await self._outbox.drain_once()
+            except Exception:
+                log.exception("error while sending notifications")
+            await asyncio.sleep(self.outbox_interval)
+
+    def _notification_dead(self, delivery: dict[str, Any], error: str) -> None:
+        row = self.repo.connection.execute("SELECT job_id FROM events WHERE id = ?", (delivery["event_id"],)).fetchone()
+        self.repo.insert_event(
+            row[0] if row else None,
+            "NOTIFICATION_FAILED",
+            dedupe_key=events.dedupe_key("NOTIFICATION_FAILED", delivery["id"]),
+            payload={"provider": delivery["provider"], "event_type": delivery["event_type"], "error": error},
+        )
 
     # ------------------------------------------------------------------
     # request handlers

@@ -84,12 +84,38 @@ class MonitoringSection(BaseModel):
         return parse_duration(self.retention)
 
 
+class TelegramSection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    token_env: str = "GPU_BROKER_TELEGRAM_BOT_TOKEN"
+    chat_id_env: str = "GPU_BROKER_TELEGRAM_CHAT_ID"
+
+
+class NotificationsSection(BaseModel):
+    """Admin alerts, sent to the admin's chat (users configure their own)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled_events: list[str] = [
+        "UNLEASED_GPU_USE",
+        "LEASE_ORPHANED",
+        "LEASE_CONFLICT",
+        "POLICY_VIOLATION",
+        "POLICY_REJECTED",
+        "GPU_HEALTH_WARNING",
+    ]
+    max_attempts: int = Field(default=8, ge=1)
+    telegram: TelegramSection = TelegramSection()
+
+
 class BrokerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     broker: BrokerSection = BrokerSection()
     scheduling: SchedulingSection = SchedulingSection()
     monitoring: MonitoringSection = MonitoringSection()
+    notifications: NotificationsSection = NotificationsSection()
 
     def socket_path(self) -> Path:
         return Path(self.broker.socket_path)

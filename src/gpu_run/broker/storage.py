@@ -143,6 +143,13 @@ _STEPS = _STEPS + (
             "CREATE INDEX audit_events_time ON audit_events (occurred_at)",
         ),
     ),
+    (
+        3,
+        (
+            "CREATE UNIQUE INDEX notification_deliveries_once ON notification_deliveries (event_id, provider)",
+            "CREATE INDEX notification_deliveries_due ON notification_deliveries (state, next_attempt_at)",
+        ),
+    ),
 )
 
 BROKER_SCHEMA = migrations.Schema("_gpu_broker_migrations", _STEPS)
