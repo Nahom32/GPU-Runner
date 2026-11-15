@@ -600,22 +600,37 @@ def _default_name(command: List[str]) -> str:
     return Path(command[0]).name or command[0]
 
 
+_END_REASONS = {
+    "timeout": "time limit reached",
+    "policy_violation": "policy violation",
+    "spawn_error": "could not start",
+    "request_denied": "request denied",
+    "admin_kill": "killed by an admin",
+    "user_stop": "stopped",
+    "user_kill": "killed",
+    "preempted": "preempted by an admin",
+    "lost": "outcome unknown",
+}
+
+
 def _state_line(job) -> str:
     state = job.state
     if state == JobState.QUEUED and job.queue_position:
         return f"QUEUED (position {job.queue_position} in the queue)"
     if state == JobState.QUEUED and job.waiting_reason:
         return f"QUEUED ({job.waiting_reason})"
-    if state in (JobState.SUCCEEDED, JobState.FAILED) and job.exit_code is not None:
-        return f"{state} (exit code {job.exit_code})"
-    if state == JobState.FAILED and job.term_signal is not None:
-        return f"FAILED (killed by signal {job.term_signal})"
+    # Why the job ended matters more than how its process died: a timed-out
+    # job dies of the SIGTERM we sent it.
     if job.end_reason and job.end_reason != "exit" and state in (
         JobState.FAILED,
         JobState.CANCELLED,
         JobState.LOST,
     ):
-        return f"{state} ({job.end_reason.replace('_', ' ')})"
+        return f"{state} ({_END_REASONS.get(job.end_reason, job.end_reason.replace('_', ' '))})"
+    if state in (JobState.SUCCEEDED, JobState.FAILED) and job.exit_code is not None:
+        return f"{state} (exit code {job.exit_code})"
+    if state == JobState.FAILED and job.term_signal is not None:
+        return f"FAILED (killed by signal {job.term_signal})"
     return state
 
 
