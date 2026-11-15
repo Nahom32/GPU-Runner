@@ -18,11 +18,13 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 import psutil
 
 POLL_INTERVAL_SECONDS = 0.05
+
+_GPU_RUN_ENV_PREFIX = "GPU_RUN_"
 
 
 class ProcessError(Exception):
@@ -60,6 +62,39 @@ def read_boot_id() -> str:
 def _process_started_at(pid: int) -> str:
     created = psutil.Process(pid).create_time()
     return datetime.fromtimestamp(created, tz=timezone.utc).isoformat()
+
+
+def filter_environment(env: Mapping[str, str], allowlist: Iterable[str]) -> dict[str, str]:
+    """Return only the variables of *env* whose names are in *allowlist*."""
+    allowed = set(allowlist)
+    return {name: value for name, value in env.items() if name in allowed}
+
+
+def job_environment(
+    base: Mapping[str, str],
+    *,
+    job_id: str,
+    gpu_uuids: Sequence[str] | None,
+    lease_id: str | None = None,
+) -> dict[str, str]:
+    """Overlay the runner-controlled variables onto a job's environment.
+
+    ``CUDA_VISIBLE_DEVICES`` always comes from the lease, as GPU UUIDs, so
+    CUDA and NVML can never disagree about device order. An inherited value
+    is overwritten, and a CPU-only job (no GPUs) gets an empty value, which
+    hides every GPU. Stale ``GPU_RUN_*`` variables are dropped. *base* is
+    not modified.
+    """
+    env = {
+        name: value
+        for name, value in base.items()
+        if not name.startswith(_GPU_RUN_ENV_PREFIX)
+    }
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_uuids or ())
+    env["GPU_RUN_JOB_ID"] = job_id
+    if lease_id:
+        env["GPU_RUN_LEASE_ID"] = lease_id
+    return env
 
 
 def spawn_job(

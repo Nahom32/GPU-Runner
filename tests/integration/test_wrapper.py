@@ -134,3 +134,37 @@ def test_wrapper_rejects_missing_command(tmp_path):
 
 def test_wrapper_main_usage_error_is_detectable():
     assert wrapper_main([]) in (1, 2)
+
+def test_missing_command_records_a_spawn_error(tmp_path, capsys):
+    result_path = tmp_path / "exit.json"
+    code = wrapper_main(
+        ["--result", str(result_path), "--", str(tmp_path / "no-such-program")]
+    )
+    assert code == 0
+    result = read_exit_result(result_path)
+    assert result["exit_code"] == 127
+    assert result["term_signal"] is None
+    assert "no-such-program" in result["spawn_error"]
+    assert "no-such-program" in capsys.readouterr().err
+
+
+def test_shell_flag_inside_the_command_is_not_a_wrapper_option(tmp_path):
+    result_path = tmp_path / "exit.json"
+    code = wrapper_main(
+        [
+            "--result",
+            str(result_path),
+            "--",
+            PYTHON,
+            "-c",
+            "import sys; sys.exit(0 if sys.argv[1:] == ['--shell'] else 3)",
+            "--shell",
+        ]
+    )
+    assert code == 0
+    assert read_exit_result(result_path)["exit_code"] == 0
+
+
+def test_result_option_after_separator_is_not_parsed(tmp_path):
+    code = wrapper_main(["--", PYTHON, "--result", str(tmp_path / "x.json")])
+    assert code == 2
