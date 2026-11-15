@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -71,6 +72,7 @@ log = logging.getLogger("gpu_run.supervisor")
 
 DEFAULT_POLL_INTERVAL_SECONDS = 0.2
 DEFAULT_ROTATE_INTERVAL_SECONDS = 5.0
+GRANT_RETRY_SECONDS = 1.0
 FOLLOW_INTERVAL_SECONDS = 0.2
 # Raw bytes per log frame. JSON escaping can grow text up to 6x (control
 # characters become \u00XX), so 8 KiB stays well inside MAX_FRAME_BYTES.
@@ -135,12 +137,14 @@ class Supervisor:
         broker: LocalBroker,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
         rotate_interval: float = DEFAULT_ROTATE_INTERVAL_SECONDS,
+        db_busy_timeout_ms: int | None = None,
         environ: dict[str, str] | None = None,
     ) -> None:
         self.config = config
         self.broker = broker
         self.poll_interval = poll_interval
         self.rotate_interval = rotate_interval
+        self._db_options = {} if db_busy_timeout_ms is None else {"busy_timeout_ms": db_busy_timeout_ms}
         self._next_rotation = 0.0
         self._secrets = collect_secrets(config, environ)
         self._repo: Repository | None = None
@@ -169,7 +173,9 @@ class Supervisor:
         self._prepare_state_dir()
         socket_path = self.config.socket_path()
         self._claim_socket(socket_path)
-        self._repo = self._stack.enter_context(Repository.open(self.config.database_path()))
+        self._repo = self._stack.enter_context(
+            Repository.open(self.config.database_path(), **self._db_options)
+        )
         self._recover()
         await self._listen(socket_path)
         self._poll_task = asyncio.create_task(self._poll_loop(), name="gpu-run-poller")
@@ -329,7 +335,7 @@ class Supervisor:
             env=filter_environment(p.env, allowlist),
             parent_job_id=None,
         )
-        self._enqueue(job_id)
+        self._enqueue_new(job_id)
         return "job", {"job": self._view(self.repo.get_job(job_id))}
 
     def _retry(self, p: Any) -> tuple[str, dict[str, Any]]:
@@ -358,7 +364,7 @@ class Supervisor:
             env=filter_environment(p.env, allowlist),
             parent_job_id=original["id"],
         )
-        self._enqueue(job_id)
+        self._enqueue_new(job_id)
         return "job", {"job": self._view(self.repo.get_job(job_id))}
 
     def _list(self, p: Any) -> tuple[str, dict[str, Any]]:
@@ -432,7 +438,43 @@ class Supervisor:
         job_id = new_id()
         job_dir = self.config.jobs_dir() / job_id
         job_dir.mkdir(mode=0o700, parents=True)
-        _write_private_json(job_dir / ENV_FILENAME, env)
+        try:
+            _write_private_json(job_dir / ENV_FILENAME, env)
+            self._create_job_record(
+                job_id,
+                job_dir,
+                name=name,
+                argv=argv,
+                uses_shell=uses_shell,
+                cwd=cwd,
+                gpus=gpus,
+                gpu_ids=gpu_ids,
+                limits=limits,
+                env_allowlist=env_allowlist,
+                env=env,
+                parent_job_id=parent_job_id,
+            )
+        except BaseException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        return job_id
+
+    def _create_job_record(
+        self,
+        job_id: str,
+        job_dir: Path,
+        *,
+        name: str,
+        argv: list[str],
+        uses_shell: bool,
+        cwd: str | None,
+        gpus: int,
+        gpu_ids: list[int] | None,
+        limits: dict[str, Any],
+        env_allowlist: list[str],
+        env: dict[str, str],
+        parent_job_id: str | None,
+    ) -> None:
         self.repo.create_job(
             {
                 "id": job_id,
@@ -451,7 +493,23 @@ class Supervisor:
                 "env_allowlist": list(env_allowlist),
             }
         )
-        return job_id
+
+    def _enqueue_new(self, job_id: str) -> None:
+        """Enqueue a just-created job; if that fails before any state change, undo the submit.
+
+        The client is told the request failed, so a job that never left
+        SUBMITTED must not linger (it would otherwise start on the next
+        restart). Once a transition has committed the job is real and stays.
+        """
+        try:
+            self._enqueue(job_id)
+        except Exception:
+            try:
+                if self.repo.delete_unstarted_job(job_id):
+                    shutil.rmtree(self.config.jobs_dir() / job_id, ignore_errors=True)
+            except sqlite3.Error:
+                log.warning("could not undo failed submit of job %s; recovery will pick it up", job_id)
+            raise
 
     def _redacted_env(self, env: dict[str, str]) -> dict[str, str]:
         """Environment metadata safe to store: secret-looking names and known secrets masked."""
@@ -495,7 +553,33 @@ class Supervisor:
             self._start(lease.job_id, lease=lease)
         except Exception:
             log.exception("failed to start job %s after its lease was granted", lease.job_id)
+            job = self._safe_get(lease.job_id)
+            if job is not None and job["state"] in (JobState.STARTING, JobState.RUNNING):
+                return  # it did start; the poller or recovery owns it from here
             self.broker.release(lease.lease_id)
+            if job is None or job["state"] == JobState.QUEUED:
+                # Still queued, but its request was consumed by the grant: ask again
+                # shortly rather than leaving it queued forever.
+                asyncio.get_running_loop().call_later(
+                    GRANT_RETRY_SECONDS, self._retry_request, lease.job_id
+                )
+
+    def _safe_get(self, job_id: str) -> dict[str, Any] | None:
+        try:
+            return self.repo.get_job(job_id)
+        except sqlite3.Error:
+            return None
+
+    def _retry_request(self, job_id: str) -> None:
+        if self._repo is None:
+            return
+        try:
+            job = self.repo.get_job(job_id)
+            if job is not None and job["state"] == JobState.QUEUED and self.broker.queue_position(job_id) is None:
+                self._requeue(job)
+        except Exception:
+            log.exception("could not re-request a lease for job %s", job_id)
+            asyncio.get_running_loop().call_later(GRANT_RETRY_SECONDS, self._retry_request, job_id)
 
     def _start(self, job_id: str, *, lease: Lease | None) -> None:
         job = self.repo.get_job(job_id)

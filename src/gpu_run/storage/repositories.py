@@ -135,6 +135,19 @@ class Repository:
                 f"UPDATE jobs SET {assignments} WHERE id = ?", (*values, job_id)
             )
 
+    def delete_unstarted_job(self, job_id: str) -> bool:
+        """Delete a job that never left SUBMITTED and has no history (a failed submit)."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                DELETE FROM jobs WHERE id = ? AND state = 'SUBMITTED'
+                AND NOT EXISTS (SELECT 1 FROM job_state_transitions WHERE job_id = ?)
+                AND NOT EXISTS (SELECT 1 FROM events WHERE job_id = ?)
+                """,
+                (job_id, job_id, job_id),
+            )
+        return cursor.rowcount == 1
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         cursor = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
         row = cursor.fetchone()
