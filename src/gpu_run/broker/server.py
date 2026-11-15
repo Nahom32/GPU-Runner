@@ -1,22 +1,724 @@
 """System-wide GPU broker daemon (spec section 5.4).
 
-Implemented in milestone 2. The entry point exists now so packaging and
-service files can reference it.
+The broker owns the machine's GPU ledger. It never runs user code: it
+identifies callers from kernel peer credentials, queues lease requests,
+grants exclusive whole-GPU leases, and pushes grants and queue positions to
+each user's supervisor over one persistent connection.
+
+Like the supervisor, it runs on a single asyncio loop that owns all state
+(the database, the connection registry, and the GPU backend), so no locks
+are needed.
 """
 
 from __future__ import annotations
 
-import sys
+import asyncio
+import contextlib
+import grp
+import logging
+import os
+import signal
+import socket
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from gpu_run.broker import identity as identity_module
+from gpu_run.broker.config import BrokerConfig, BrokerConfigError, load_broker_config
+from gpu_run.broker.identity import Identity, IdentityError
+from gpu_run.broker.scheduler import GpuSlot, Infeasible, Pending, check_feasible, schedule
+from gpu_run.broker.storage import BrokerStore, DoubleBooking
+from gpu_run.ids import new_id
+from gpu_run.monitoring.gpu import GpuBackend, GpuUnavailable, NvmlGpus
+from gpu_run.processes import read_boot_id
+from gpu_run.protocol import (
+    BROKER_REQUESTS,
+    BROKER_RESPONSES,
+    MAX_FRAME_BYTES,
+    Message,
+    ProtocolError,
+    decode,
+    encode,
+)
+
+log = logging.getLogger("gpu_run.broker")
+
+DEFAULT_TICK_SECONDS = 1.0
+DEFAULT_INVENTORY_SECONDS = 30.0
 
 
-def main() -> int:
+class BrokerStartupError(Exception):
+    """Raised when the broker cannot start."""
+
+
+class RequestError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass
+class _Connection:
+    identity: Identity
+    writer: asyncio.StreamWriter
+    supervisor: bool = False
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _epoch(timestamp: str) -> float:
+    return datetime.fromisoformat(timestamp).timestamp()
+
+
+class Broker:
+    def __init__(
+        self,
+        config: BrokerConfig,
+        *,
+        gpus: GpuBackend,
+        tick_interval: float = DEFAULT_TICK_SECONDS,
+        inventory_interval: float = DEFAULT_INVENTORY_SECONDS,
+        extra_listeners: Iterable[tuple[Path, Identity]] = (),
+        resolve_identity: Callable[[Any], Identity] = identity_module.identify,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.gpus = gpus
+        self.tick_interval = tick_interval
+        self.inventory_interval = inventory_interval
+        self._extra_listeners = list(extra_listeners)
+        self._resolve_identity = resolve_identity
+        self.clock = clock
+        self.boot_id = read_boot_id()
+        self._stack = contextlib.ExitStack()
+        self._store: BrokerStore | None = None
+        self._servers: list[asyncio.base_events.Server] = []
+        self._socket_paths: list[Path] = []
+        self._supervisors: dict[int, _Connection] = {}
+        self._client_tasks: set[asyncio.Task] = set()
+        self._tick_task: asyncio.Task | None = None
+        self._shutdown = asyncio.Event()
+        self._waiting: dict[str, str] = {}
+        self._pushed_positions: dict[int, dict[str, int]] = {}
+        self._next_inventory = 0.0
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    # ------------------------------------------------------------------
+    # lifecycle
+
+    async def run(self, ready: Callable[[], None] | None = None) -> None:
+        try:
+            await self.start()
+            if ready is not None:
+                ready()
+            await self._shutdown.wait()
+        finally:
+            await self.close()
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        state_dir = self.config.database_path().parent
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        self._claim_socket(self.config.socket_path())
+        for path, _ in self._extra_listeners:
+            self._claim_socket(Path(path))
+        self._store = self._stack.enter_context(BrokerStore.open(self.config.database_path()))
+        self._sync_inventory()
+        self._recover()
+        await self._listen(self.config.socket_path(), None, group=self.config.broker.socket_group)
+        for path, fixed in self._extra_listeners:
+            await self._listen(Path(path), fixed, group="")
+        self._tick_task = asyncio.create_task(self._tick_loop(), name="gpu-broker-tick")
+        log.info("broker listening on %s", self.config.socket_path())
+
+    def request_shutdown(self) -> None:
+        self._shutdown.set()
+
+    async def close(self) -> None:
+        for server in self._servers:
+            server.close()
+        self._servers.clear()
+        for path in self._socket_paths:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        self._socket_paths.clear()
+        tasks = [t for t in (self._tick_task, *self._client_tasks) if t is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tick_task = None
+        self._stack.close()
+        self._store = None
+
+    @property
+    def store(self) -> BrokerStore:
+        if self._store is None:
+            raise RuntimeError("the broker is not running")
+        return self._store
+
+    def call_soon_and_wait(self, fn: Callable[[], Any], timeout: float = 5.0) -> Any:
+        """Run *fn* on the broker's loop from another thread and return its result."""
+        assert self._loop is not None
+
+        async def _call() -> Any:
+            return fn()
+
+        return asyncio.run_coroutine_threadsafe(_call(), self._loop).result(timeout)
+
+    def _claim_socket(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not (path.exists() or path.is_symlink()):
+            return
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(1.0)
+        try:
+            probe.connect(str(path))
+        except OSError:
+            path.unlink()
+            return
+        finally:
+            probe.close()
+        raise BrokerStartupError(f"another gpu-broker is already listening on {path}")
+
+    async def _listen(self, path: Path, fixed: Identity | None, *, group: str) -> None:
+        previous = os.umask(0o007)
+        try:
+            server = await asyncio.start_unix_server(
+                lambda r, w: self._handle_client(r, w, fixed),
+                path=str(path),
+                limit=MAX_FRAME_BYTES + 1,
+            )
+        finally:
+            os.umask(previous)
+        os.chmod(path, 0o660)
+        if group:
+            try:
+                os.chown(path, -1, grp.getgrnam(group).gr_gid)
+            except (KeyError, PermissionError, OSError) as exc:
+                log.warning("could not give group %r access to %s: %s", group, path, exc)
+        self._servers.append(server)
+        self._socket_paths.append(path)
+
+    # ------------------------------------------------------------------
+    # connections
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        fixed: Identity | None,
+    ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        conn: _Connection | None = None
+        try:
+            try:
+                who = fixed or self._resolve_identity(writer.get_extra_info("socket"))
+            except IdentityError as exc:
+                await self._send(writer, "error", {"code": "identity", "message": str(exc)})
+                return
+            conn = _Connection(identity=who, writer=writer)
+            while True:
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    await self._send(writer, "error", {"code": "frame_too_large", "message": f"request exceeds {MAX_FRAME_BYTES} bytes"})
+                    return
+                if not line:
+                    return
+                try:
+                    message = decode(line, registry=BROKER_REQUESTS)
+                except ProtocolError as exc:
+                    await self._send(writer, "error", {"code": "protocol", "message": str(exc)})
+                    return
+                await self._answer(conn, message)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            if task is not None:
+                self._client_tasks.discard(task)
+            if conn is not None and conn.supervisor and self._supervisors.get(conn.identity.uid) is conn:
+                del self._supervisors[conn.identity.uid]
+                self._pushed_positions.pop(conn.identity.uid, None)
+                log.info("supervisor for %s disconnected", conn.identity.username)
+                with contextlib.suppress(Exception):
+                    self._kick()
+            writer.close()
+
+    async def _answer(self, conn: _Connection, message: Message) -> None:
+        try:
+            reply = self._dispatch(conn, message)
+        except RequestError as exc:
+            reply = ("error", {"code": exc.code, "message": exc.message})
+        except Exception as exc:
+            log.exception("error handling %s from %s", message.type, conn.identity.username)
+            reply = ("error", {"code": "internal", "message": f"internal error: {exc}"})
+        if reply is not None and (message.ref is not None or reply[0] == "error"):
+            await self._send(conn.writer, reply[0], reply[1], ref=message.ref)
+        await self._flush_pushes()
+
+    async def _send(self, writer: asyncio.StreamWriter, msg_type: str, payload: dict[str, Any], *, ref: str | None = None) -> None:
+        writer.write(encode(msg_type, payload, registry=BROKER_RESPONSES, ref=ref))
+        with contextlib.suppress(ConnectionError):
+            await writer.drain()
+
+    def _push(self, uid: int, msg_type: str, payload: dict[str, Any]) -> bool:
+        """Queue a message to a user's supervisor; False if it is not connected."""
+        conn = self._supervisors.get(uid)
+        if conn is None:
+            return False
+        try:
+            conn.writer.write(encode(msg_type, payload, registry=BROKER_RESPONSES))
+        except (ConnectionError, RuntimeError):
+            return False
+        return True
+
+    async def _flush_pushes(self) -> None:
+        for conn in list(self._supervisors.values()):
+            with contextlib.suppress(ConnectionError):
+                await conn.writer.drain()
+
+    def connected_users(self) -> set[int]:
+        """Uids whose supervisor is currently connected."""
+        return set(self._supervisors)
+
+    def send_stop(self, uid: int, job_id: str, reason: str) -> bool:
+        """Ask a user's supervisor to stop one of its jobs (admin kill, preemption, policing)."""
+        return self._push(uid, "job.stop", {"job_id": job_id, "reason": reason})
+
+    # ------------------------------------------------------------------
+    # requests
+
+    def _dispatch(self, conn: _Connection, message: Message) -> tuple[str, dict[str, Any]] | None:
+        p = message.payload
+        kind = message.type
+        if kind == "gpus":
+            return "gpus.view", {"gpus": self._gpu_views(), "queue": self._queue_views()}
+        if kind == "queue":
+            return "queue.view", {"requests": self._queue_views()}
+        if kind == "hello":
+            return self._hello(conn)
+        if not conn.supervisor:
+            raise RequestError("hello_required", "send hello before making lease requests")
+        if kind == "lease.check":
+            self._feasible(p.gpus, self._resolve_ids(p.gpu_ids))
+            return "ok", {}
+        if kind == "lease.request":
+            return self._request(conn, p, answering=message.ref is not None)
+        if kind == "lease.cancel":
+            self._cancel(conn, p.job_id)
+            return "ok", {}
+        if kind == "lease.release":
+            self._release(conn, p.lease_id)
+            return "ok", {}
+        if kind == "lease.reclaim":
+            return self._reclaim(conn, p)
+        if kind == "lease.heartbeat":
+            self.store.heartbeat(conn.identity.uid, p.lease_ids)
+            return "ok", {}
+        raise RequestError("protocol", f"unhandled message {kind!r}")
+
+    def _hello(self, conn: _Connection) -> tuple[str, dict[str, Any]]:
+        uid = conn.identity.uid
+        existing = self._supervisors.get(uid)
+        if existing is not None and existing is not conn and not existing.writer.is_closing():
+            raise RequestError(
+                "already_connected",
+                f"a supervisor for {conn.identity.username} is already connected",
+            )
+        conn.supervisor = True
+        self._supervisors[uid] = conn
+        self._pushed_positions.pop(uid, None)
+        log.info("supervisor for %s connected", conn.identity.username)
+        scheduling = self.config.scheduling
+        self._kick()
+        return "welcome", {
+            "uid": uid,
+            "username": conn.identity.username,
+            "heartbeat_interval": scheduling.heartbeat_seconds,
+            "lease_ttl": scheduling.lease_ttl_seconds,
+        }
+
+    def _request(self, conn: _Connection, p: Any, *, answering: bool) -> tuple[str, dict[str, Any]]:
+        who = conn.identity
+        existing = self.store.find_live(who.uid, p.job_id)
+        if existing is not None:
+            if existing["state"] == "ORPHANED":
+                self.store.set_state(existing["id"], "ACTIVE")
+                existing = self.store.get_lease(existing["id"])
+            return self._lease_reply(existing)
+
+        try:
+            uuids = self._resolve_ids(p.gpu_ids)
+            self._feasible(p.gpus, uuids)
+        except RequestError as exc:
+            self.store.record_event(
+                {
+                    "type": "REQUEST_DENIED",
+                    "dedupe_key": new_id(),
+                    "actor_uid": who.uid,
+                    "actor_username": who.username,
+                    "payload": {"job_id": p.job_id, "gpus": p.gpus, "reason": exc.message},
+                }
+            )
+            raise
+
+        queued = sum(1 for lease in self.store.live_leases() if lease["uid"] == who.uid and lease["state"] == "QUEUED")
+        limit = self.config.scheduling.max_queued
+        if queued >= limit:
+            raise RequestError("queue_limit", f"{who.username} already has {queued} queued request(s) (limit {limit})")
+
+        lease_id = new_id()
+        self.store.add_queued(
+            {
+                "id": lease_id,
+                "uid": who.uid,
+                "username": who.username,
+                "job_ref": p.job_id,
+                "job_name": p.job_name,
+                "gpus_requested": p.gpus,
+                "gpu_uuids_requested": uuids,
+                "limits": {"walltime_seconds": p.walltime_seconds} if p.walltime_seconds else {},
+                "requested_at": _utc_now(),
+                "boot_id": self.boot_id,
+            }
+        )
+        self._kick(answering=lease_id if answering else None)
+        return self._lease_reply(self.store.get_lease(lease_id))
+
+    def _lease_reply(self, lease: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        if lease["state"] == "QUEUED":
+            return "lease.queued", {
+                "job_id": lease["job_ref"],
+                "lease_id": lease["id"],
+                "position": self._position(lease["id"]),
+            }
+        return "lease.granted", self._granted_payload(lease)
+
+    def _granted_payload(self, lease: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "job_id": lease["job_ref"],
+            "lease_id": lease["id"],
+            "gpu_uuids": lease["gpu_uuids"],
+            "limits": lease["limits"],
+        }
+
+    def _cancel(self, conn: _Connection, job_id: str) -> None:
+        lease = self.store.find_live(conn.identity.uid, job_id)
+        if lease is None:
+            return
+        if lease["state"] == "QUEUED":
+            self.store.end_lease(lease["id"], "CANCELLED", reason="cancelled")
+        else:
+            self._end(lease, "RELEASED", reason="released", actor=conn.identity)
+        self._kick()
+
+    def _release(self, conn: _Connection, lease_id: str) -> None:
+        lease = self.store.get_lease(lease_id)
+        if lease is None or lease["state"] not in ("ACTIVE", "ORPHANED", "QUEUED"):
+            return
+        if lease["uid"] != conn.identity.uid:
+            raise RequestError("forbidden", f"lease {lease_id} belongs to another user")
+        if lease["state"] == "QUEUED":
+            self.store.end_lease(lease_id, "CANCELLED", reason="cancelled")
+        else:
+            self._end(lease, "RELEASED", reason="released", actor=conn.identity)
+        self._kick()
+
+    def _reclaim(self, conn: _Connection, p: Any) -> tuple[str, dict[str, Any]]:
+        """A restarted supervisor re-registers a lease its running job still holds."""
+        who = conn.identity
+        lease = self.store.get_lease(p.lease_id)
+        if lease is not None and lease["uid"] == who.uid and lease["state"] in ("ACTIVE", "ORPHANED"):
+            if lease["state"] == "ORPHANED":
+                self.store.set_state(lease["id"], "ACTIVE", event=self._event("LEASE_RECLAIMED", lease, who))
+            self.store.heartbeat(who.uid, [lease["id"]])
+            return "lease.reclaimed", self._granted_payload(self.store.get_lease(lease["id"]))
+
+        # The lease ended while its supervisor was away (expired, or the broker
+        # lost it). If the GPUs are still free, re-grant them to the job.
+        busy = self.store.busy_gpus()
+        present = {g["uuid"] for g in self.store.gpus() if g["present"]}
+        wanted = list(p.gpu_uuids)
+        if wanted and set(wanted) <= present and not busy & set(wanted):
+            lease_id = new_id()
+            self.store.add_queued(
+                {
+                    "id": lease_id,
+                    "uid": who.uid,
+                    "username": who.username,
+                    "job_ref": p.job_id,
+                    "job_name": lease["job_name"] if lease else "",
+                    "gpus_requested": len(wanted),
+                    "gpu_uuids_requested": wanted,
+                    "limits": lease["limits"] if lease else {},
+                    "requested_at": _utc_now(),
+                    "boot_id": self.boot_id,
+                }
+            )
+            new = self.store.get_lease(lease_id)
+            self.store.activate(lease_id, wanted, event=self._event("LEASE_RECLAIMED", new, who))
+            return "lease.reclaimed", self._granted_payload(self.store.get_lease(lease_id))
+        self.store.record_event(
+            {
+                "type": "LEASE_CONFLICT",
+                "dedupe_key": new_id(),
+                "actor_uid": who.uid,
+                "actor_username": who.username,
+                "lease_id": p.lease_id,
+                "payload": {"job_id": p.job_id, "gpu_uuids": wanted},
+            }
+        )
+        return "lease.lost", {
+            "job_id": p.job_id,
+            "lease_id": p.lease_id,
+            "reason": "the lease ended and its GPUs were granted to another job",
+        }
+
+    def _end(self, lease: dict[str, Any], state: str, *, reason: str, actor: Identity | None) -> None:
+        event_type = {"RELEASED": "LEASE_RELEASED", "EXPIRED": "LEASE_EXPIRED"}.get(state)
+        event = self._event(event_type, lease, actor) if event_type else None
+        self.store.end_lease(lease["id"], state, reason=reason, event=event)
+
+    def _event(self, event_type: str, lease: dict[str, Any], actor: Identity | None) -> dict[str, Any]:
+        return {
+            "type": event_type,
+            "dedupe_key": f"{lease['id']}:{event_type}:{new_id()}" if event_type == "LEASE_RECLAIMED" else f"{lease['id']}:{event_type}",
+            "actor_uid": actor.uid if actor else lease["uid"],
+            "actor_username": actor.username if actor else lease["username"],
+            "lease_id": lease["id"],
+            "payload": {
+                "job_id": lease["job_ref"],
+                "job_name": lease["job_name"],
+                "holder": lease["username"],
+                "gpu_uuids": lease.get("gpu_uuids") or [],
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # scheduling
+
+    def _slots(self) -> list[GpuSlot]:
+        return [
+            GpuSlot(uuid=g["uuid"], index=g["gpu_index"], present=g["present"], drained=g["drained"])
+            for g in self.store.gpus()
+        ]
+
+    def _resolve_ids(self, gpu_ids: list[int] | None) -> list[str] | None:
+        if gpu_ids is None:
+            return None
+        by_index = {g["gpu_index"]: g["uuid"] for g in self.store.gpus() if g["present"]}
+        missing = [str(i) for i in gpu_ids if i not in by_index]
+        if missing:
+            raise RequestError(
+                "request_denied",
+                f"GPU {', '.join(missing)} does not exist on this host "
+                f"(valid indices: {sorted(by_index) or 'none'})",
+            )
+        return [by_index[i] for i in gpu_ids]
+
+    def _feasible(self, gpus: int, uuids: list[str] | None) -> None:
+        try:
+            check_feasible(gpus, uuids, self._slots())
+        except Infeasible as exc:
+            raise RequestError("request_denied", str(exc)) from exc
+
+    def _kick(self, *, answering: str | None = None) -> None:
+        """Run a scheduling pass, push grants, and push changed queue positions."""
+        queued = [lease for lease in self.store.live_leases() if lease["state"] == "QUEUED"]
+        pending = [
+            Pending(
+                lease_id=lease["id"],
+                gpus=lease["gpus_requested"],
+                gpu_uuids=tuple(lease["gpu_uuids_requested"]) if lease["gpu_uuids_requested"] else None,
+                requested_at=_epoch(lease["requested_at"]),
+                connected=lease["uid"] in self._supervisors,
+            )
+            for lease in queued
+        ]
+        result = schedule(
+            pending,
+            self._slots(),
+            self.store.busy_gpus(),
+            now=self.clock(),
+            reserve_after=self.config.scheduling.reserve_after_seconds,
+        )
+        by_id = {lease["id"]: lease for lease in queued}
+        for grant in result.grants:
+            lease = by_id[grant.lease_id]
+            try:
+                self.store.activate(
+                    grant.lease_id,
+                    grant.gpu_uuids,
+                    boot_id=self.boot_id,
+                    event=self._event("LEASE_GRANTED", {**lease, "gpu_uuids": list(grant.gpu_uuids)}, None),
+                )
+            except DoubleBooking:
+                log.error("refused a grant that would double-book %s", grant.gpu_uuids)
+                continue
+            if grant.lease_id != answering:
+                self._push(lease["uid"], "lease.granted", self._granted_payload(self.store.get_lease(grant.lease_id)))
+        self._waiting = result.waiting
+        self._push_positions()
+
+    def _queue_order(self) -> list[dict[str, Any]]:
+        return [lease for lease in self.store.live_leases() if lease["state"] == "QUEUED"]
+
+    def _position(self, lease_id: str) -> int | None:
+        for position, lease in enumerate(self._queue_order(), start=1):
+            if lease["id"] == lease_id:
+                return position
+        return None
+
+    def _push_positions(self) -> None:
+        per_user: dict[int, dict[str, int]] = {}
+        for position, lease in enumerate(self._queue_order(), start=1):
+            per_user.setdefault(lease["uid"], {})[lease["job_ref"]] = position
+        for uid in list(self._supervisors):
+            positions = per_user.get(uid, {})
+            if self._pushed_positions.get(uid) != positions:
+                if self._push(uid, "queue.positions", {"positions": positions}):
+                    self._pushed_positions[uid] = positions
+
+    # ------------------------------------------------------------------
+    # views
+
+    def _queue_views(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "position": position,
+                "username": lease["username"],
+                "job_name": lease["job_name"],
+                "job_id": lease["job_ref"],
+                "gpus": lease["gpus_requested"],
+                "gpu_uuids": lease["gpu_uuids_requested"],
+                "requested_at": lease["requested_at"],
+                "reason": self._waiting.get(lease["id"], "waiting"),
+            }
+            for position, lease in enumerate(self._queue_order(), start=1)
+        ]
+
+    def _gpu_views(self) -> list[dict[str, Any]]:
+        holders: dict[str, dict[str, Any]] = {}
+        for lease in self.store.live_leases():
+            if lease["state"] in ("ACTIVE", "ORPHANED"):
+                for uuid in lease["gpu_uuids"]:
+                    holders[uuid] = lease
+        views = []
+        for gpu in self.store.gpus():
+            lease = holders.get(gpu["uuid"])
+            if not gpu["present"]:
+                state = "missing"
+            elif lease is not None:
+                state = "orphaned" if lease["state"] == "ORPHANED" else "leased"
+            elif gpu["drained"]:
+                state = "drained"
+            else:
+                state = "free"
+            view: dict[str, Any] = {
+                "index": gpu["gpu_index"],
+                "uuid": gpu["uuid"],
+                "model": gpu["model"],
+                "state": state,
+                "drained": gpu["drained"],
+                "memory_total": gpu["memory_bytes"] or None,
+            }
+            if lease is not None:
+                view.update(
+                    holder=lease["username"],
+                    job_name=lease["job_name"],
+                    job_id=lease["job_ref"],
+                    lease_id=lease["id"],
+                    held_since=lease["granted_at"],
+                )
+            if gpu["present"]:
+                try:
+                    sample = self.gpus.sample(gpu["uuid"])
+                    view.update(
+                        utilization_percent=sample.utilization_percent,
+                        memory_used=sample.memory_used,
+                        memory_total=sample.memory_total or view["memory_total"],
+                    )
+                except GpuUnavailable:
+                    pass
+            views.append(view)
+        return views
+
+    # ------------------------------------------------------------------
+    # periodic work
+
+    async def _tick_loop(self) -> None:
+        while True:
+            try:
+                self._tick()
+                await self._flush_pushes()
+            except Exception:
+                log.exception("error in the broker's periodic work")
+            await asyncio.sleep(self.tick_interval)
+
+    def _tick(self) -> None:
+        if time.monotonic() >= self._next_inventory:
+            self._next_inventory = time.monotonic() + self.inventory_interval
+            self._sync_inventory()
+        self._check_leases()
+        self._kick()
+
+    def _sync_inventory(self) -> None:
+        try:
+            devices = self.gpus.devices()
+        except GpuUnavailable as exc:
+            log.warning("cannot list GPUs: %s", exc)
+            return
+        change = self.store.sync_inventory(devices)
+        for uuid in change.added:
+            log.info("found GPU %s", uuid)
+        for uuid in change.vanished:
+            log.warning("GPU %s is no longer reported by NVML", uuid)
+            self.store.record_event(
+                {
+                    "type": "GPU_HEALTH_WARNING",
+                    "dedupe_key": f"{uuid}:vanished:{new_id()}",
+                    "payload": {"gpu_uuid": uuid, "problem": "no longer reported by NVML"},
+                }
+            )
+
+    def _check_leases(self) -> None:
+        """Heartbeat expiry and orphan handling (milestone 2.6)."""
+
+    def _recover(self) -> None:
+        """Broker restart reconciliation (milestone 2.7)."""
+
+
+def main(argv: list[str] | None = None) -> int:
     """Run the GPU broker in the foreground."""
-    print(
-        "gpu-broker: the system-wide broker is not implemented yet (milestone 2); "
-        "supervisors currently allocate GPUs in-process",
-        file=sys.stderr,
-    )
-    return 1
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        config = load_broker_config()
+    except BrokerConfigError as exc:
+        log.error("%s", exc)
+        return 2
+    broker = Broker(config, gpus=NvmlGpus())
+
+    async def _serve() -> None:
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(signum, broker.request_shutdown)
+        await broker.run()
+
+    try:
+        asyncio.run(_serve())
+    except BrokerStartupError as exc:
+        log.error("%s", exc)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

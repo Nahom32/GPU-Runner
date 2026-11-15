@@ -17,7 +17,17 @@ from gpu_run.broker.local import LocalBroker
 from gpu_run.client import SupervisorClient
 from gpu_run.config import Config, JobsConfig, ServerConfig
 from gpu_run.supervisor import Supervisor
-from support import TEST_GPUS, SupervisorThread, kill_recorded_jobs
+from gpu_run.broker.config import BrokerConfig, BrokerSection, SchedulingSection
+from gpu_run.broker.identity import Identity
+from gpu_run.broker.server import Broker
+from gpu_run.monitoring.fake import FakeGpus
+from support import TEST_GPUS, BrokerLink, ServiceThread, SupervisorThread, kill_recorded_jobs
+
+USERS = {
+    "alice": Identity(uid=50001, username="alice", groups=frozenset({"gpu-users", "nlp-lab"})),
+    "bob": Identity(uid=50002, username="bob", groups=frozenset({"gpu-users", "vision-lab"})),
+    "carol": Identity(uid=50003, username="carol", groups=frozenset({"gpu-users"})),
+}
 
 
 @pytest.fixture
@@ -63,3 +73,62 @@ def start_supervisor(make_config):
 def client(state_dir):
     return SupervisorClient(state_dir / "supervisor.sock")
 
+
+
+@pytest.fixture
+def broker_dir():
+    path = Path(tempfile.mkdtemp(prefix="gb-", dir="/tmp"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def fake_gpus():
+    return FakeGpus(2)
+
+
+@pytest.fixture
+def start_broker(broker_dir, fake_gpus):
+    """Start a broker with one extra listener per test user (alice.sock, bob.sock, ...)."""
+    running: list[ServiceThread] = []
+
+    def _start(gpus=None, **scheduling) -> Broker:
+        config = BrokerConfig(
+            broker=BrokerSection(
+                socket_path=str(broker_dir / "broker.sock"),
+                state_dir=str(broker_dir),
+                socket_group="",
+            ),
+            scheduling=SchedulingSection(**scheduling),
+        )
+        broker = Broker(
+            config,
+            gpus=gpus or fake_gpus,
+            tick_interval=0.05,
+            extra_listeners=[(broker_dir / f"{name}.sock", ident) for name, ident in USERS.items()],
+        )
+        running.append(ServiceThread(broker).start())
+        return broker
+
+    yield _start
+    for runner in running:
+        runner.stop()
+
+
+@pytest.fixture
+def link(broker_dir):
+    """Open a persistent connection as a test user: link("alice")."""
+    links: list[BrokerLink] = []
+
+    def _open(user: str | None = None, hello: bool = True) -> BrokerLink:
+        path = broker_dir / (f"{user}.sock" if user else "broker.sock")
+        connection = BrokerLink(path)
+        links.append(connection)
+        if hello:
+            reply = connection.call("hello")
+            assert reply.type == "welcome", reply
+        return connection
+
+    yield _open
+    for connection in links:
+        connection.close()

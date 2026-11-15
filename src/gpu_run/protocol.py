@@ -261,15 +261,22 @@ class _Envelope(BaseModel):
     version: StrictInt
     type: str
     payload: dict[str, Any] = {}
+    ref: str | None = None
 
 
 @dataclass(frozen=True)
 class Message:
-    """One decoded protocol message with its schema-validated payload."""
+    """One decoded protocol message with its schema-validated payload.
+
+    ``ref`` correlates a reply with its request on a persistent connection
+    (the broker socket). Pushed messages and the supervisor socket's strict
+    request/response exchanges leave it unset.
+    """
 
     type: str
     payload: BaseModel
     version: int = PROTOCOL_VERSION
+    ref: str | None = None
 
 
 def check_version(version: int) -> None:
@@ -292,6 +299,7 @@ def encode(
     *,
     version: int = PROTOCOL_VERSION,
     registry: Registry = SUPERVISOR_REQUESTS,
+    ref: str | None = None,
 ) -> bytes:
     """Serialize one message to a newline-terminated frame.
 
@@ -305,6 +313,8 @@ def encode(
         "type": msg_type,
         "payload": model.model_dump(mode="json"),
     }
+    if ref is not None:
+        body["ref"] = ref
     frame = json.dumps(body, sort_keys=True).encode("utf-8") + b"\n"
     if len(frame) > MAX_FRAME_BYTES:
         raise FrameTooLarge(
@@ -333,7 +343,7 @@ def decode(frame: bytes | str, *, registry: Registry = SUPERVISOR_REQUESTS) -> M
         raise MalformedFrame(f"invalid envelope: {exc}") from exc
     check_version(envelope.version)
     model = _payload_model(registry, envelope.type, envelope.payload)
-    return Message(type=envelope.type, payload=model, version=envelope.version)
+    return Message(type=envelope.type, payload=model, version=envelope.version, ref=envelope.ref)
 
 
 def _read_text(frame: bytes | str) -> str:
@@ -369,3 +379,182 @@ def _payload_model(
         return model_cls.model_validate(dict(payload))
     except ValidationError as exc:
         raise InvalidPayload(f"invalid payload for {msg_type!r}: {exc}") from exc
+
+
+# ---- the broker socket (spec section 12) ----
+
+
+class HelloPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LeaseCheckPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gpus: int = Field(ge=1)
+    gpu_ids: list[int] | None = None
+
+
+class LeaseRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    job_name: str = ""
+    gpus: int = Field(ge=1)
+    gpu_ids: list[int] | None = None
+    walltime_seconds: float | None = Field(default=None, gt=0)
+
+
+class JobRefPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+
+
+class LeaseIdPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: str
+
+
+class LeaseReclaimPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    lease_id: str
+    gpu_uuids: list[str]
+
+
+class LeaseHeartbeatPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_ids: list[str]
+
+
+class EmptyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+BROKER_REQUESTS = Registry(
+    "broker requests",
+    {
+        "hello": HelloPayload,
+        "lease.check": LeaseCheckPayload,
+        "lease.request": LeaseRequestPayload,
+        "lease.cancel": JobRefPayload,
+        "lease.release": LeaseIdPayload,
+        "lease.reclaim": LeaseReclaimPayload,
+        "lease.heartbeat": LeaseHeartbeatPayload,
+        "gpus": EmptyPayload,
+        "queue": EmptyPayload,
+    },
+)
+
+
+class WelcomePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    uid: int
+    username: str
+    heartbeat_interval: float
+    lease_ttl: float
+
+
+class LeaseQueuedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    lease_id: str
+    position: int | None
+
+
+class LeaseGrantedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    lease_id: str
+    gpu_uuids: list[str]
+    limits: dict[str, Any] = {}
+
+
+class LeaseLostPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    lease_id: str
+    reason: str
+
+
+class QueuePositionsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    positions: dict[str, int]
+
+
+class JobStopPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    reason: Literal["admin_kill", "preempted", "policy_violation"]
+
+
+class GpuView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    index: int
+    uuid: str
+    model: str
+    state: Literal["free", "leased", "orphaned", "drained", "missing"]
+    drained: bool = False
+    holder: str | None = None
+    job_name: str | None = None
+    job_id: str | None = None
+    lease_id: str | None = None
+    held_since: str | None = None
+    utilization_percent: float | None = None
+    memory_used: int | None = None
+    memory_total: int | None = None
+
+
+class QueueView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    position: int
+    username: str
+    job_name: str
+    job_id: str
+    gpus: int
+    gpu_uuids: list[str] | None = None
+    requested_at: str
+    reason: str
+
+
+class GpusViewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gpus: list[GpuView]
+    queue: list[QueueView]
+
+
+class QueueViewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requests: list[QueueView]
+
+
+BROKER_RESPONSES = Registry(
+    "broker responses",
+    {
+        "welcome": WelcomePayload,
+        "ok": EmptyPayload,
+        "error": ErrorPayload,
+        "lease.queued": LeaseQueuedPayload,
+        "lease.granted": LeaseGrantedPayload,
+        "lease.reclaimed": LeaseGrantedPayload,
+        "lease.lost": LeaseLostPayload,
+        "queue.positions": QueuePositionsPayload,
+        "job.stop": JobStopPayload,
+        "gpus.view": GpusViewPayload,
+        "queue.view": QueueViewPayload,
+    },
+)
