@@ -781,6 +781,17 @@ class Broker:
             )
 
 
+def _gpu_backend() -> GpuBackend:
+    """NVML, or N fake GPUs when GPU_BROKER_FAKE_GPUS=N (development and tests only)."""
+    fake = os.environ.get("GPU_BROKER_FAKE_GPUS")
+    if fake:
+        from gpu_run.monitoring.fake import FakeGpus
+
+        log.warning("GPU_BROKER_FAKE_GPUS=%s: serving FAKE GPUs; never use this on a real server", fake)
+        return FakeGpus(int(fake))
+    return NvmlGpus()
+
+
 def _pid_owner(pid: int) -> int | None:
     """The real uid that owns *pid*, or None if it is gone or unreadable."""
     import psutil
@@ -799,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
     except BrokerConfigError as exc:
         log.error("%s", exc)
         return 2
-    broker = Broker(config, gpus=NvmlGpus())
+    broker = Broker(config, gpus=_gpu_backend())
 
     async def _serve() -> None:
         loop = asyncio.get_running_loop()
