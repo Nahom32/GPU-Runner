@@ -59,7 +59,8 @@ def read_boot_id() -> str:
     return f"boottime-{psutil.boot_time():.0f}"
 
 
-def _process_started_at(pid: int) -> str:
+def process_start_time(pid: int) -> str:
+    """UTC ISO-8601 creation time of *pid*, used to detect PID reuse."""
     created = psutil.Process(pid).create_time()
     return datetime.fromtimestamp(created, tz=timezone.utc).isoformat()
 
@@ -146,7 +147,7 @@ def spawn_job(
 
     return RunningProcess(
         pid=proc.pid,
-        process_started_at=_process_started_at(proc.pid),
+        process_started_at=process_start_time(proc.pid),
         boot_id=read_boot_id(),
         stdout_path=out_path,
         stderr_path=err_path,

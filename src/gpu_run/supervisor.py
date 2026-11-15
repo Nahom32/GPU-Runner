@@ -50,6 +50,7 @@ from gpu_run.processes import (
     ProcessError,
     filter_environment,
     job_environment,
+    read_boot_id,
     signal_process_group,
     spawn_job,
 )
@@ -62,6 +63,7 @@ from gpu_run.protocol import (
     decode,
     encode,
 )
+from gpu_run import recovery
 from gpu_run.storage.repositories import Repository
 from gpu_run.wrapper import RESULT_FILENAME, read_exit_result, wrapper_command
 
@@ -168,6 +170,7 @@ class Supervisor:
         socket_path = self.config.socket_path()
         self._claim_socket(socket_path)
         self._repo = self._stack.enter_context(Repository.open(self.config.database_path()))
+        self._recover()
         await self._listen(socket_path)
         self._poll_task = asyncio.create_task(self._poll_loop(), name="gpu-run-poller")
         log.info("supervisor listening on %s", socket_path)
@@ -562,6 +565,124 @@ class Supervisor:
         return {str(k): str(v) for k, v in data.items()}
 
     # ------------------------------------------------------------------
+    # recovery after a restart (spec section 8)
+
+    def _recover(self) -> None:
+        """Reconcile every non-terminal job left by a previous supervisor."""
+        boot_id = read_boot_id()
+        requeue: list[dict[str, Any]] = []
+        for job in self.repo.list_jobs(states=_ACTIVE_STATES):
+            job_id = job["id"]
+            result_path = self.config.jobs_dir() / job_id / RESULT_FILENAME
+            decision = recovery.plan(
+                job,
+                boot_id=boot_id,
+                result_exists=result_path.exists(),
+                process_matches=_process_matches,
+                find_wrapper=lambda path=result_path: recovery.find_wrapper(path),
+            )
+            log.info("recovering job %s (%s): %s", job_id, job["state"], decision.action.value)
+            try:
+                self._apply_recovery(job, decision, requeue)
+            except Exception:
+                log.exception("could not recover job %s", job_id)
+
+        # Re-request leases in the original queue order, after every resumed
+        # job has reclaimed its GPUs, so nothing is granted twice.
+        requeue.sort(key=lambda job: (job["queued_at"] or job["submitted_at"], job["id"]))
+        for job in requeue:
+            try:
+                self._requeue(job)
+            except Exception:
+                log.exception("could not requeue job %s", job["id"])
+
+    def _apply_recovery(
+        self,
+        job: dict[str, Any],
+        decision: recovery.Decision,
+        requeue: list[dict[str, Any]],
+    ) -> None:
+        job_id = job["id"]
+        action = decision.action
+        if action is recovery.Action.START:
+            self._start(job_id, lease=None)
+        elif action is recovery.Action.REQUEUE:
+            requeue.append(job)
+        elif action is recovery.Action.ADOPT:
+            self._transition(
+                job_id,
+                JobState.RUNNING,
+                updates={
+                    "pid": decision.pid,
+                    "process_started_at": decision.process_started_at,
+                    "boot_id": read_boot_id(),
+                    "started_at": decision.process_started_at,
+                },
+                reason={"recovered": "adopted a job process that was started but not recorded"},
+            )
+            self._resume(self.repo.get_job(job_id))
+        elif action is recovery.Action.RESUME:
+            self._resume(job)
+        elif action is recovery.Action.FINALIZE:
+            if job["state"] == JobState.STARTING:
+                # It did run: record that before its outcome.
+                self._transition(
+                    job_id,
+                    JobState.RUNNING,
+                    reason={"recovered": "found an exit result for a job that was starting"},
+                )
+            self._finalize(job_id, lost_message=decision.message)
+        elif action is recovery.Action.LOST:
+            self._end(
+                job_id,
+                reason=EndReason.LOST,
+                exit_code=None,
+                term_signal=None,
+                message=decision.message,
+            )
+
+    def _resume(self, job: dict[str, Any]) -> None:
+        """Observe a job that survived the restart, reclaiming its GPUs."""
+        job_id = job["id"]
+        if job["lease_id"]:
+            self.broker.reclaim(
+                job_id, lease_id=job["lease_id"], gpu_uuids=job["gpu_uuids"] or []
+            )
+        watch = _Watch(job_id, job["pid"], job["process_started_at"])
+        self._watches[job_id] = watch
+        reason = EndReason(job["end_reason"]) if job["end_reason"] else None
+        if reason in CANCELLATION_REASONS:
+            # A stop was requested before the restart; its escalation timer was
+            # lost with the old supervisor, so carry the stop out again.
+            if reason is EndReason.USER_KILL:
+                signal_process_group(watch.pid, signal.SIGKILL)
+            else:
+                signal_process_group(watch.pid, signal.SIGTERM)
+                watch.kill_at = time.monotonic() + self.config.jobs.stop_grace_seconds
+
+    def _requeue(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        if job["state"] == JobState.SUBMITTED:
+            self._enqueue(job_id)
+            return
+        limits = job["limits"] or {}
+        try:
+            self.broker.request(
+                job_id,
+                gpus=job["gpus_requested"],
+                gpu_ids=job["gpu_ids_requested"],
+                walltime_seconds=limits.get("walltime_seconds"),
+            )
+        except LeaseDenied as exc:
+            self._end(
+                job_id,
+                reason=EndReason.REQUEST_DENIED,
+                exit_code=None,
+                term_signal=None,
+                message=str(exc),
+            )
+
+    # ------------------------------------------------------------------
     # observing and ending jobs
 
     async def _poll_loop(self) -> None:
@@ -609,7 +730,7 @@ class Supervisor:
             _reap(watch.pid)
             self._finalize(watch.job_id)
 
-    def _finalize(self, job_id: str) -> None:
+    def _finalize(self, job_id: str, *, lost_message: str | None = None) -> None:
         """Resolve a job whose process has exited, from its durable exit result."""
         job = self.repo.get_job(job_id)
         result = _read_result(self.config.jobs_dir() / job_id / RESULT_FILENAME)
@@ -627,7 +748,7 @@ class Supervisor:
 
         if result is None and reason not in CANCELLATION_REASONS | FAILURE_REASONS:
             reason = EndReason.LOST
-            message = "the job's wrapper exited without recording an exit result"
+            message = lost_message or "the job's wrapper exited without recording an exit result"
         self._end(
             job_id,
             reason=reason,
