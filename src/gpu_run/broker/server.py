@@ -750,7 +750,29 @@ class Broker:
         return pids
 
     def _recover(self) -> None:
-        """Broker restart reconciliation (milestone 2.7)."""
+        """Reconcile leases left by a previous broker (spec section 8).
+
+        Leases from a previous boot cannot have live processes, so they expire
+        at once. Every other held lease gets a fresh heartbeat: its supervisor
+        has one ``lease_ttl`` to reconnect and reclaim before the usual expiry
+        and orphan rules apply. The held GPUs stay held throughout, so queued
+        requests can still be granted the free ones safely. Queued requests
+        keep their place and wait for their supervisors to reconnect.
+        """
+        stale = 0
+        for lease in self.store.live_leases():
+            if lease["state"] in ("ACTIVE", "ORPHANED") and lease["boot_id"] != self.boot_id:
+                self._end(lease, "EXPIRED", reason="the host restarted", actor=None)
+                stale += 1
+        self.store.refresh_heartbeats()
+        live = self.store.live_leases()
+        if live or stale:
+            log.info(
+                "recovered %d held and %d queued lease(s); expired %d from a previous boot",
+                sum(1 for lease in live if lease["state"] != "QUEUED"),
+                sum(1 for lease in live if lease["state"] == "QUEUED"),
+                stale,
+            )
 
 
 def _pid_owner(pid: int) -> int | None:

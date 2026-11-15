@@ -108,7 +108,9 @@ def start_broker(broker_dir, fake_gpus):
             pid_owner=pid_owner or (lambda pid: None),
             extra_listeners=[(broker_dir / f"{name}.sock", ident) for name, ident in USERS.items()],
         )
-        running.append(ServiceThread(broker).start())
+        runner = ServiceThread(broker).start()
+        broker.test_runner = runner  # lets a test stop and restart the broker
+        running.append(runner)
         return broker
 
     yield _start
