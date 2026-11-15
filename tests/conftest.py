@@ -92,7 +92,7 @@ def start_broker(broker_dir, fake_gpus):
     """Start a broker with one extra listener per test user (alice.sock, bob.sock, ...)."""
     running: list[ServiceThread] = []
 
-    def _start(gpus=None, **scheduling) -> Broker:
+    def _start(gpus=None, pid_owner=None, **scheduling) -> Broker:
         config = BrokerConfig(
             broker=BrokerSection(
                 socket_path=str(broker_dir / "broker.sock"),
@@ -105,6 +105,7 @@ def start_broker(broker_dir, fake_gpus):
             config,
             gpus=gpus or fake_gpus,
             tick_interval=0.05,
+            pid_owner=pid_owner or (lambda pid: None),
             extra_listeners=[(broker_dir / f"{name}.sock", ident) for name, ident in USERS.items()],
         )
         running.append(ServiceThread(broker).start())

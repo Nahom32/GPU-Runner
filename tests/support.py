@@ -135,7 +135,9 @@ class BrokerLink:
 
         self.sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         self.sock.connect(str(path))
-        self.reader = self.sock.makefile("rb")
+        # A raw buffer rather than makefile(): a file object is unusable after
+        # a read times out, and these tests wait with timeouts on purpose.
+        self._buffer = bytearray()
         self._refs = 0
         self.inbox: list = []
 
@@ -153,10 +155,24 @@ class BrokerLink:
 
         if self.inbox:
             return self.inbox.pop(0)
-        self.sock.settimeout(timeout)
-        line = self.reader.readline(MAX_FRAME_BYTES + 1)
-        if not line:
-            raise ConnectionError("broker closed the connection")
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self._buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no frame from the broker")
+            self.sock.settimeout(remaining)
+            try:
+                data = self.sock.recv(MAX_FRAME_BYTES)
+            except (TimeoutError, OSError) as exc:
+                if isinstance(exc, TimeoutError) or "timed out" in str(exc):
+                    raise TimeoutError("no frame from the broker") from None
+                raise
+            if not data:
+                raise ConnectionError("broker closed the connection")
+            self._buffer.extend(data)
+        end = self._buffer.index(b"\n") + 1
+        line = bytes(self._buffer[:end])
+        del self._buffer[:end]
         return decode(line, registry=BROKER_RESPONSES)
 
     def call(self, msg_type: str, payload: dict | None = None, timeout: float = 5.0):
@@ -198,9 +214,8 @@ class BrokerLink:
     def close(self) -> None:
         import socket as _socket
 
-        # The makefile() reader holds its own reference to the descriptor, so
-        # shut the socket down explicitly; otherwise the peer never sees EOF.
-        for action in (lambda: self.sock.shutdown(_socket.SHUT_RDWR), self.reader.close, self.sock.close):
+        # Shut down explicitly so the peer sees EOF even if a reference lingers.
+        for action in (lambda: self.sock.shutdown(_socket.SHUT_RDWR), self.sock.close):
             try:
                 action()
             except OSError:

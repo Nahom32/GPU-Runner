@@ -85,6 +85,7 @@ class Broker:
         inventory_interval: float = DEFAULT_INVENTORY_SECONDS,
         extra_listeners: Iterable[tuple[Path, Identity]] = (),
         resolve_identity: Callable[[Any], Identity] = identity_module.identify,
+        pid_owner: Callable[[int], int | None] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
@@ -93,6 +94,7 @@ class Broker:
         self.inventory_interval = inventory_interval
         self._extra_listeners = list(extra_listeners)
         self._resolve_identity = resolve_identity
+        self._pid_owner = pid_owner or _pid_owner
         self.clock = clock
         self.boot_id = read_boot_id()
         self._stack = contextlib.ExitStack()
@@ -322,7 +324,7 @@ class Broker:
         if kind == "lease.reclaim":
             return self._reclaim(conn, p)
         if kind == "lease.heartbeat":
-            self.store.heartbeat(conn.identity.uid, p.lease_ids)
+            self._heartbeat(conn, p.lease_ids)
             return "ok", {}
         raise RequestError("protocol", f"unhandled message {kind!r}")
 
@@ -482,6 +484,14 @@ class Broker:
             "lease_id": p.lease_id,
             "reason": "the lease ended and its GPUs were granted to another job",
         }
+
+    def _heartbeat(self, conn: _Connection, lease_ids: list[str]) -> None:
+        self.store.heartbeat(conn.identity.uid, lease_ids)
+        for lease_id in lease_ids:
+            lease = self.store.get_lease(lease_id)
+            if lease is not None and lease["uid"] == conn.identity.uid and lease["state"] == "ORPHANED":
+                # Its supervisor is back: the lease is held normally again.
+                self.store.set_state(lease_id, "ACTIVE", event=self._event("LEASE_RECLAIMED", lease, conn.identity))
 
     def _end(self, lease: dict[str, Any], state: str, *, reason: str, actor: Identity | None) -> None:
         event_type = {"RELEASED": "LEASE_RELEASED", "EXPIRED": "LEASE_EXPIRED"}.get(state)
@@ -691,10 +701,66 @@ class Broker:
             )
 
     def _check_leases(self) -> None:
-        """Heartbeat expiry and orphan handling (milestone 2.6)."""
+        """Expire or orphan silent leases; release orphans whose processes are gone.
+
+        A lease whose heartbeats have stopped for ``lease_ttl`` is freed only
+        when its holder has no processes left on its GPUs. Otherwise it is
+        ORPHANED and keeps the GPUs, so a crashed supervisor can never cause a
+        double booking. If NVML cannot answer, the lease is kept (orphaned):
+        freeing GPUs that might be in use is the worse mistake.
+        """
+        now = self.clock()
+        ttl = self.config.scheduling.lease_ttl_seconds
+        changed = False
+        for lease in self.store.live_leases():
+            state = lease["state"]
+            if state == "ACTIVE":
+                heartbeat = lease["last_heartbeat_at"] or lease["granted_at"]
+                if heartbeat and now - _epoch(heartbeat) <= ttl:
+                    continue
+                holders = self._holder_processes(lease)
+                if holders == []:
+                    log.info("lease %s of %s expired; its GPUs are free", lease["id"], lease["username"])
+                    self._end(lease, "EXPIRED", reason="heartbeats stopped and no processes remained", actor=None)
+                else:
+                    log.warning(
+                        "lease %s of %s stopped heartbeating but its GPUs are still in use; keeping it as orphaned",
+                        lease["id"],
+                        lease["username"],
+                    )
+                    self.store.set_state(lease["id"], "ORPHANED", event=self._event("LEASE_ORPHANED", lease, None))
+                changed = True
+            elif state == "ORPHANED" and self._holder_processes(lease) == []:
+                log.info("orphaned lease %s has no processes left; releasing it", lease["id"])
+                self._end(lease, "RELEASED", reason="the orphaned job's processes exited", actor=None)
+                changed = True
+        if changed:
+            self._kick()
+
+    def _holder_processes(self, lease: dict[str, Any]) -> list[int] | None:
+        """PIDs owned by the lease holder on its GPUs, or None if NVML cannot tell."""
+        pids: list[int] = []
+        try:
+            for uuid in lease["gpu_uuids"]:
+                for process in self.gpus.processes(uuid):
+                    if self._pid_owner(process.pid) == lease["uid"]:
+                        pids.append(process.pid)
+        except GpuUnavailable:
+            return None
+        return pids
 
     def _recover(self) -> None:
         """Broker restart reconciliation (milestone 2.7)."""
+
+
+def _pid_owner(pid: int) -> int | None:
+    """The real uid that owns *pid*, or None if it is gone or unreadable."""
+    import psutil
+
+    try:
+        return psutil.Process(pid).uids().real
+    except (psutil.Error, AttributeError):
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
