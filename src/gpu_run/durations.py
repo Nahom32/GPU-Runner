@@ -59,3 +59,24 @@ def format_duration(seconds: float) -> str:
     if minutes:
         return f"{minutes}m {secs}s"
     return f"{secs}s"
+
+
+_SIZE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?$")
+_SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
+
+
+def parse_size(text: str) -> int | None:
+    """Bytes in a size such as ``32G``, ``512M``, or ``64GiB`` (binary units).
+
+    ``none`` means no limit and returns None. A bare number is bytes.
+    """
+    cleaned = text.strip().lower()
+    if cleaned == "none":
+        return None
+    match = _SIZE.match(cleaned)
+    if not match:
+        raise DurationError(f"invalid size {text!r}: use a number with a unit, like 512M, 32G, or 1T")
+    value = int(float(match.group(1)) * _SIZE_UNITS[match.group(2)])
+    if value <= 0:
+        raise DurationError(f"invalid size {text!r}: must be larger than zero")
+    return value
