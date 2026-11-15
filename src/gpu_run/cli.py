@@ -299,6 +299,24 @@ def queue(ctx: typer.Context) -> None:
     _print_table(("#", "USER", "JOB", "GPUS", "WAITING", "REASON"), rows)
 
 
+@app.command()
+def limits(ctx: typer.Context) -> None:
+    """Show your effective limits on this server and the policy rule behind each one."""
+    view = _broker_request(ctx.obj, "limits").payload
+    groups = ", ".join(view.groups) or "none"
+    typer.echo(f"Limits for {view.username} (groups: {groups})" + (" [admin]" if view.is_admin else ""))
+    _print_table(("LIMIT", "VALUE", "SOURCE"), [(item.name, item.value, item.source) for item in view.limits])
+    if view.group_caps:
+        typer.echo("")
+        typer.echo("Group caps:")
+        for cap in view.group_caps:
+            typer.echo(f"  {cap.name}: {cap.value} ({cap.source})")
+    typer.echo("")
+    held = f"{view.held_gpus} GPU" + ("" if view.held_gpus == 1 else "s")
+    queued = f"{view.queued_requests} queued request" + ("" if view.queued_requests == 1 else "s")
+    typer.echo(f"Using now: {held} held, {queued}")
+
+
 admin_app = typer.Typer(help="Lab admin commands (need membership in the admin group).", no_args_is_help=True)
 policy_app = typer.Typer(help="Work with policy files.", no_args_is_help=True)
 admin_app.add_typer(policy_app, name="policy")

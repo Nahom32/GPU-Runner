@@ -335,6 +335,8 @@ class Broker:
             return "gpus.view", {"gpus": self._gpu_views(), "queue": self._queue_views()}
         if kind == "queue":
             return "queue.view", {"requests": self._queue_views()}
+        if kind == "limits":
+            return "limits.view", self._limits_view(conn.identity)
         if kind == "hello":
             return self._hello(conn)
         if not conn.supervisor:
@@ -357,6 +359,46 @@ class Broker:
             self._heartbeat(conn, p.lease_ids)
             return "ok", {}
         raise RequestError("protocol", f"unhandled message {kind!r}")
+
+    def _limits_view(self, who: Identity) -> dict[str, Any]:
+        """The caller's effective limits, each with the rule it came from (spec section 6.3)."""
+        from gpu_run.durations import format_duration
+
+        limits = self._limits(who)
+        src = limits.sources
+
+        def size(value: int | None) -> str:
+            return "unlimited" if value is None else f"{value / 2**30:.1f} GiB"
+
+        def duration(value: float | None) -> str:
+            return "none" if value is None else format_duration(value)
+
+        gpus = "all" if limits.gpus == "all" else ", ".join(str(ref) for ref in limits.gpus)
+        rows = [
+            ("GPUs you may use", gpus, src["gpus"]),
+            ("GPUs at once", "unlimited" if limits.max_gpus is None else str(limits.max_gpus), src["max_gpus"]),
+            ("Queued requests", str(limits.max_queued), src["max_queued"]),
+            ("Longest job", duration(limits.max_walltime_seconds), src["max_walltime"]),
+            ("Default time limit", duration(limits.default_walltime_seconds), src["default_walltime"]),
+            ("Memory per job", size(limits.max_memory_bytes), src["max_memory"]),
+            ("CPUs per job", "unlimited" if limits.max_cpus is None else f"{limits.max_cpus:g}", src["max_cpus"]),
+            ("GPU memory per job", size(limits.max_gpu_memory_bytes), src["max_gpu_memory"]),
+            ("Over GPU memory", limits.gpu_memory_action, src["gpu_memory_action"]),
+        ]
+        live = [lease for lease in self.store.live_leases() if lease["uid"] == who.uid]
+        return {
+            "username": who.username,
+            "groups": sorted(who.groups),
+            "is_admin": self._is_admin(who),
+            "limits": [{"name": n, "value": v, "source": s_} for n, v, s_ in rows],
+            "group_caps": [
+                {"name": cap.group, "value": f"{cap.limit} GPU{'' if cap.limit == 1 else 's'} at once, combined",
+                 "source": f"groups.{cap.group}.group_max_gpus"}
+                for cap in limits.group_caps
+            ],
+            "held_gpus": sum(len(lease["gpu_uuids"]) for lease in live if lease["state"] != "QUEUED"),
+            "queued_requests": sum(1 for lease in live if lease["state"] == "QUEUED"),
+        }
 
     # ------------------------------------------------------------------
     # access control (spec section 6.1)
