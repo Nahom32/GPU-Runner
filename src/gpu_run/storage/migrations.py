@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Sequence
 
 _TRACKING_TABLE = "_gpu_run_migrations"
@@ -95,9 +96,30 @@ _SCHEMA_STEPS: tuple[tuple[int, Sequence[str]], ...] = (
             """,
         ),
     ),
+    (
+        3,
+        (
+            # Multi-user design (spec section 9.1): GPU requests, broker
+            # leases, effective limits, and the reason a job ended.
+            "ALTER TABLE jobs ADD COLUMN gpus_requested INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN gpu_ids_requested_json TEXT",
+            "ALTER TABLE jobs ADD COLUMN lease_id TEXT",
+            "ALTER TABLE jobs ADD COLUMN gpu_uuids_json TEXT",
+            "ALTER TABLE jobs ADD COLUMN limits_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE jobs ADD COLUMN scope_unit TEXT",
+            "ALTER TABLE jobs ADD COLUMN queued_at TEXT",
+            "ALTER TABLE jobs ADD COLUMN end_reason TEXT",
+            "ALTER TABLE jobs ADD COLUMN env_allowlist_json TEXT NOT NULL DEFAULT '[]'",
+            "CREATE INDEX jobs_state ON jobs (state)",
+        ),
+    ),
 )
 
 SCHEMA_VERSION = len(_SCHEMA_STEPS)
+
+
+class MigrationError(Exception):
+    """Raised when a migration cannot run safely (for example, the backup failed)."""
 
 
 def _utc_now() -> str:
@@ -120,39 +142,91 @@ def _tracking_table_exists(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
-def _latest_version(conn: sqlite3.Connection) -> int:
+def current_version(conn: sqlite3.Connection) -> int:
+    """The schema version recorded in *conn* (0 for an empty database)."""
     if not _tracking_table_exists(conn):
         return 0
     row = conn.execute(f"SELECT MAX(version) FROM {_TRACKING_TABLE}").fetchone()
     return int(row[0]) if row and row[0] is not None else 0
 
 
-def apply(conn: sqlite3.Connection, *, savepoint: str = "_gpu_run_migration") -> None:
-    """Upgrade *conn* to :data:`SCHEMA_VERSION` atomically and idempotently.
+def apply(
+    conn: sqlite3.Connection,
+    *,
+    target_version: int = SCHEMA_VERSION,
+    savepoint: str = "_gpu_run_migration",
+) -> None:
+    """Upgrade *conn* to *target_version* atomically and idempotently.
 
     Already-current databases are left untouched. A failed upgrade rolls back to
     the savepoint and re-raises, leaving the schema and recorded version exactly
     as they were before the call.
     """
-    applied = _latest_version(conn)
-    if applied >= SCHEMA_VERSION:
+    if not 0 < target_version <= SCHEMA_VERSION:
+        raise MigrationError(f"unknown schema version {target_version}")
+    applied = current_version(conn)
+    if applied >= target_version:
         return
 
     conn.execute(f"SAVEPOINT {savepoint}")
     try:
         _ensure_tracking_table(conn)
         for version, statements in _SCHEMA_STEPS:
-            if version <= applied:
+            if version <= applied or version > target_version:
                 continue
             for statement in statements:
                 conn.execute(statement)
         conn.execute(f"DELETE FROM {_TRACKING_TABLE}")
         conn.execute(
             f"INSERT INTO {_TRACKING_TABLE} (version, applied_at) VALUES (?, ?)",
-            (SCHEMA_VERSION, _utc_now()),
+            (target_version, _utc_now()),
         )
         conn.execute(f"RELEASE {savepoint}")
     except BaseException:
         conn.execute(f"ROLLBACK TO {savepoint}")
         conn.execute(f"RELEASE {savepoint}")
         raise
+
+def backup(conn: sqlite3.Connection, destination: str | Path) -> Path:
+    """Copy *conn* to *destination* with SQLite's online backup API.
+
+    Never copy a live WAL database file directly: the backup API produces a
+    consistent snapshot. Raises :class:`MigrationError` on failure and removes
+    any partial file.
+    """
+    target = Path(destination)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dest = sqlite3.connect(str(target))
+        try:
+            conn.backup(dest)
+        finally:
+            dest.close()
+    except (OSError, sqlite3.Error) as exc:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise MigrationError(f"database backup to {target} failed: {exc}") from exc
+    return target
+
+
+def upgrade(
+    conn: sqlite3.Connection,
+    *,
+    backup_dir: str | Path,
+    db_name: str,
+) -> Path | None:
+    """Back up an existing database, then migrate it to :data:`SCHEMA_VERSION`.
+
+    A fresh (version 0) or already-current database is migrated without a
+    backup. Returns the backup path, or None when no backup was needed. If the
+    backup fails, the migration does not run.
+    """
+    applied = current_version(conn)
+    backup_path: Path | None = None
+    if 0 < applied < SCHEMA_VERSION:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = backup(conn, Path(backup_dir) / f"{db_name}.v{applied}-{stamp}.bak")
+    apply(conn)
+    return backup_path

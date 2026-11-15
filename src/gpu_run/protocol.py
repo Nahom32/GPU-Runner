@@ -1,4 +1,4 @@
-"""Versioned JSON messages over the CLI↔supervisor Unix-domain socket.
+"""Versioned JSON messages over the gpu-run Unix-domain sockets.
 
 Framing (spec section 11): each message is exactly one UTF-8 encoded JSON
 object on a single line, terminated by ``\\n``. ``json.dumps`` never emits a
@@ -16,19 +16,28 @@ both peers validate it on decode. Peers that disagree either interoperate
 identically or fail fast with :class:`UnsupportedVersion` telling the user
 to restart the other side — never a silent misinterpretation.
 
-Message payloads are validated with Pydantic against the registry in
-:data:`PAYLOAD_MODELS`; unknown message types are rejected rather than
-passed through. The registry is extended as the supervisor and CLI gain
-commands.
+Message payloads are validated with Pydantic against a :class:`Registry`.
+Each direction of each socket has its own registry: requests to the
+supervisor (:data:`SUPERVISOR_REQUESTS`, the default) and the supervisor's
+responses (:data:`SUPERVISOR_RESPONSES`). A message type that is not in the
+registry for the channel it arrived on is rejected, so a frame sent to the
+wrong peer fails loudly. The broker's registries arrive in milestone 2.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    model_validator,
+)
 
 PROTOCOL_VERSION = 1
 
@@ -59,6 +68,21 @@ class InvalidPayload(ProtocolError):
     """Raised when a payload fails Pydantic schema validation."""
 
 
+@dataclass(frozen=True)
+class Registry:
+    """The message types accepted on one direction of one socket."""
+
+    name: str
+    models: dict[str, type[BaseModel]]
+
+
+# ---- requests to the supervisor ----
+
+
+class PingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
 class SubmitPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -66,13 +90,31 @@ class SubmitPayload(BaseModel):
     argv: list[str]
     uses_shell: bool = False
     cwd: str | None = None
+    env: dict[str, str] = {}
     env_allowlist: list[str] = []
+    gpus: int = Field(default=1, ge=0)
+    gpu_ids: list[int] | None = None
+    walltime_seconds: float | None = Field(default=None, gt=0)
     disable_oom_detection: bool = False
     disable_stall_detection: bool = False
+
+    @model_validator(mode="after")
+    def _check_gpu_ids(self) -> "SubmitPayload":
+        if self.gpu_ids is None:
+            return self
+        if any(index < 0 for index in self.gpu_ids):
+            raise ValueError("gpu_ids must be non-negative")
+        if len(set(self.gpu_ids)) != len(self.gpu_ids):
+            raise ValueError("gpu_ids must not repeat")
+        if len(self.gpu_ids) != self.gpus:
+            raise ValueError("gpus must equal the number of gpu_ids")
+        return self
 
 
 class ListPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    active_only: bool = False
 
 
 class StatusPayload(BaseModel):
@@ -86,13 +128,15 @@ class LogsPayload(BaseModel):
 
     job_id: str
     follow: bool = False
+    stream: Literal["both", "stdout", "stderr"] = "both"
+    tail_lines: int | None = Field(default=None, ge=0)
 
 
 class StopPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     job_id: str
-    grace_period: float | None = None
+    grace_period: float | None = Field(default=None, ge=0)
 
 
 class KillPayload(BaseModel):
@@ -105,17 +149,110 @@ class RetryPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     job_id: str
+    env: dict[str, str] = {}
 
 
-PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
-    "submit": SubmitPayload,
-    "list": ListPayload,
-    "status": StatusPayload,
-    "logs": LogsPayload,
-    "stop": StopPayload,
-    "kill": KillPayload,
-    "retry": RetryPayload,
-}
+SUPERVISOR_REQUESTS = Registry(
+    "supervisor requests",
+    {
+        "ping": PingPayload,
+        "submit": SubmitPayload,
+        "list": ListPayload,
+        "status": StatusPayload,
+        "logs": LogsPayload,
+        "stop": StopPayload,
+        "kill": KillPayload,
+        "retry": RetryPayload,
+    },
+)
+
+PAYLOAD_MODELS: dict[str, type[BaseModel]] = SUPERVISOR_REQUESTS.models
+"""Backward-compatible name for the supervisor request models."""
+
+
+# ---- responses from the supervisor ----
+
+
+class JobView(BaseModel):
+    """A job as the CLI sees it (timestamps are UTC ISO-8601 strings)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    state: str
+    argv: list[str]
+    uses_shell: bool = False
+    cwd: str | None = None
+    env_allowlist: list[str] = []
+    gpus_requested: int = 0
+    gpu_ids_requested: list[int] | None = None
+    gpu_uuids: list[str] | None = None
+    lease_id: str | None = None
+    limits: dict[str, Any] = {}
+    pid: int | None = None
+    submitted_at: str
+    queued_at: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    exit_code: int | None = None
+    term_signal: int | None = None
+    end_reason: str | None = None
+    parent_job_id: str | None = None
+    queue_position: int | None = None
+    stdout_path: str
+    stderr_path: str
+
+
+class PongPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pid: int
+
+
+class ErrorPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    message: str
+
+
+class JobPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job: JobView
+
+
+class JobsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    jobs: list[JobView]
+
+
+class LogChunkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stream: Literal["stdout", "stderr"]
+    data: str
+
+
+class LogEndPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+
+
+SUPERVISOR_RESPONSES = Registry(
+    "supervisor responses",
+    {
+        "pong": PongPayload,
+        "error": ErrorPayload,
+        "job": JobPayload,
+        "jobs": JobsPayload,
+        "log_chunk": LogChunkPayload,
+        "log_end": LogEndPayload,
+    },
+)
 
 
 class _Envelope(BaseModel):
@@ -154,6 +291,7 @@ def encode(
     payload: Mapping[str, Any] | None = None,
     *,
     version: int = PROTOCOL_VERSION,
+    registry: Registry = SUPERVISOR_REQUESTS,
 ) -> bytes:
     """Serialize one message to a newline-terminated frame.
 
@@ -161,7 +299,7 @@ def encode(
     invalid payload fails at the sender rather than on the wire. Frames that
     would exceed :data:`MAX_FRAME_BYTES` are rejected before sending.
     """
-    model = _payload_model(msg_type, dict(payload or {}))
+    model = _payload_model(registry, msg_type, dict(payload or {}))
     body = {
         "version": version,
         "type": msg_type,
@@ -175,7 +313,7 @@ def encode(
     return frame
 
 
-def decode(frame: bytes | str) -> Message:
+def decode(frame: bytes | str, *, registry: Registry = SUPERVISOR_REQUESTS) -> Message:
     """Parse, version-check, and validate exactly one frame.
 
     Checks run cheapest-first: size, UTF-8, JSON, envelope, version, type,
@@ -194,7 +332,7 @@ def decode(frame: bytes | str) -> Message:
     except ValidationError as exc:
         raise MalformedFrame(f"invalid envelope: {exc}") from exc
     check_version(envelope.version)
-    model = _payload_model(envelope.type, envelope.payload)
+    model = _payload_model(registry, envelope.type, envelope.payload)
     return Message(type=envelope.type, payload=model, version=envelope.version)
 
 
@@ -217,12 +355,15 @@ def _too_large(size: int) -> FrameTooLarge:
     return FrameTooLarge(f"frame is {size} bytes, limit is {MAX_FRAME_BYTES}")
 
 
-def _payload_model(msg_type: str, payload: Mapping[str, Any]) -> BaseModel:
-    model_cls = PAYLOAD_MODELS.get(msg_type)
+def _payload_model(
+    registry: Registry, msg_type: str, payload: Mapping[str, Any]
+) -> BaseModel:
+    model_cls = registry.models.get(msg_type)
     if model_cls is None:
-        known = ", ".join(sorted(PAYLOAD_MODELS))
+        known = ", ".join(sorted(registry.models))
         raise UnknownMessageType(
-            f"unknown message type: {msg_type!r} (known types: {known})"
+            f"unknown message type for {registry.name}: {msg_type!r} "
+            f"(known types: {known})"
         )
     try:
         return model_cls.model_validate(dict(payload))

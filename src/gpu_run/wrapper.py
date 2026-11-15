@@ -26,6 +26,8 @@ from typing import Sequence
 
 RESULT_FILENAME = "exit.json"
 
+SPAWN_ERROR_EXIT_CODE = 127
+
 
 class WrapperError(Exception):
     """Raised when the wrapper is invoked with invalid arguments."""
@@ -109,18 +111,34 @@ def _usage_error(message: str) -> int:
 
 
 def _parse_args(argv: list[str]) -> tuple[Path, bool, list[str]]:
-    if "--result" not in argv:
-        raise WrapperError("missing --result <path>")
-    result_index = argv.index("--result")
-    if result_index + 1 >= len(argv):
-        raise WrapperError("--result requires a value")
-    result_path = Path(argv[result_index + 1])
+    """Parse wrapper options, which all come before the ``--`` separator.
 
-    uses_shell = "--shell" in argv
+    Everything after ``--`` belongs to the user command, so a command that
+    itself takes ``--shell`` or ``--result`` is never misread.
+    """
     if "--" not in argv:
         raise WrapperError("missing '--' separator before the command")
     separator = argv.index("--")
+    options = argv[:separator]
     command = argv[separator + 1 :]
+
+    result_path: Path | None = None
+    uses_shell = False
+    index = 0
+    while index < len(options):
+        option = options[index]
+        if option == "--result":
+            if index + 1 >= len(options):
+                raise WrapperError("--result requires a value")
+            result_path = Path(options[index + 1])
+            index += 2
+        elif option == "--shell":
+            uses_shell = True
+            index += 1
+        else:
+            raise WrapperError(f"unknown wrapper option {option!r}")
+    if result_path is None:
+        raise WrapperError("missing --result <path>")
     if not command:
         raise WrapperError("missing command after '--'")
     if uses_shell and len(command) != 1:
@@ -146,11 +164,29 @@ def wrapper_main(argv: list[str] | None = None) -> int:
         return _usage_error(str(exc))
 
     cmd: str | list[str] = command[0] if uses_shell else list(command)
-    child = subprocess.Popen(
-        cmd,
-        shell=uses_shell,
-        stdin=subprocess.DEVNULL,
-    )
+    try:
+        child = subprocess.Popen(
+            cmd,
+            shell=uses_shell,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        # The command could not start (missing executable, permission denied,
+        # bad working directory). Record it as a failed run with the shell's
+        # conventional "command not found" code instead of crashing without a
+        # result, which recovery would have to treat as an unknown outcome.
+        message = f"failed to start {command[0]!r}: {exc}"
+        print(f"gpu-run wrapper: {message}", file=sys.stderr)
+        _atomic_write_json(
+            result_path,
+            {
+                "exit_code": SPAWN_ERROR_EXIT_CODE,
+                "term_signal": None,
+                "spawn_error": message,
+                "finished_at": _utc_now(),
+            },
+        )
+        return 0
 
     def _forward(signum: int, _frame) -> None:
         try:

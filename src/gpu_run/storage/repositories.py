@@ -17,9 +17,36 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from gpu_run.storage import database, migrations
+
+# Columns stored as JSON, keyed by the field name callers use.
+_JSON_FIELDS: dict[str, str] = {
+    "gpu_ids_requested": "gpu_ids_requested_json",
+    "gpu_uuids": "gpu_uuids_json",
+    "limits": "limits_json",
+    "env_allowlist": "env_allowlist_json",
+}
+
+# Columns that :meth:`Repository.update_job` may set. ``state`` is excluded:
+# it changes only through :meth:`Repository.transition`, which records history.
+_UPDATABLE_COLUMNS = frozenset(
+    {
+        "pid",
+        "process_started_at",
+        "boot_id",
+        "started_at",
+        "finished_at",
+        "exit_code",
+        "term_signal",
+        "lease_id",
+        "scope_unit",
+        "queued_at",
+        "end_reason",
+        *_JSON_FIELDS,
+    }
+)
 
 
 class DuplicateEvent(Exception):
@@ -42,11 +69,16 @@ class Repository:
 
     @classmethod
     @contextlib.contextmanager
-    def open(cls, path: str | Path):
-        """Open the database at *path*, migrate it, and yield a repository."""
-        with database.connect(path) as conn:
-            migrations.apply(conn)
+    def open(cls, path: str | Path, **connect_kwargs: Any):
+        """Open the database at *path*, back it up if needed, migrate it, and yield a repository."""
+        db_path = Path(path)
+        with database.connect(db_path, **connect_kwargs) as conn:
+            migrations.upgrade(conn, backup_dir=db_path.parent, db_name=db_path.name)
             yield cls(conn)
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
 
     # ---- jobs ----
 
@@ -62,13 +94,16 @@ class Repository:
         submitted in the ``state`` given by the record.
         """
         job_id = str(record["id"])
+        gpu_ids = record.get("gpu_ids_requested")
         with self._conn:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
                     id, name, argv_json, uses_shell, state, cwd, env_redacted_json,
-                    submitted_at, stdout_path, stderr_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    submitted_at, stdout_path, stderr_path, parent_job_id,
+                    gpus_requested, gpu_ids_requested_json, limits_json,
+                    env_allowlist_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -81,17 +116,66 @@ class Repository:
                     occurred_at or _utc_now(),
                     record["stdout_path"],
                     record["stderr_path"],
+                    record.get("parent_job_id"),
+                    int(record.get("gpus_requested", 0)),
+                    _dumps(list(gpu_ids)) if gpu_ids is not None else None,
+                    _dumps(dict(record.get("limits") or {})),
+                    _dumps(list(record.get("env_allowlist") or [])),
                 ),
             )
         return job_id
+
+    def update_job(self, job_id: str, **fields: Any) -> None:
+        """Set non-state columns on a job in one transaction."""
+        assignments, values = _assignments(fields)
+        if not assignments:
+            return
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE jobs SET {assignments} WHERE id = ?", (*values, job_id)
+            )
+
+    def delete_unstarted_job(self, job_id: str) -> bool:
+        """Delete a job that never left SUBMITTED and has no history (a failed submit)."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                DELETE FROM jobs WHERE id = ? AND state = 'SUBMITTED'
+                AND NOT EXISTS (SELECT 1 FROM job_state_transitions WHERE job_id = ?)
+                AND NOT EXISTS (SELECT 1 FROM events WHERE job_id = ?)
+                """,
+                (job_id, job_id, job_id),
+            )
+        return cursor.rowcount == 1
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         cursor = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
         row = cursor.fetchone()
         return row_to_job(row, cursor.description) if row else None
 
-    def list_jobs(self) -> list[dict[str, Any]]:
-        cursor = self._conn.execute("SELECT * FROM jobs ORDER BY submitted_at")
+    def list_jobs(self, states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """All jobs in submission order, optionally limited to *states*."""
+        if states is None:
+            cursor = self._conn.execute("SELECT * FROM jobs ORDER BY submitted_at, id")
+        else:
+            wanted = [str(state) for state in states]
+            if not wanted:
+                return []
+            marks = ", ".join("?" for _ in wanted)
+            cursor = self._conn.execute(
+                f"SELECT * FROM jobs WHERE state IN ({marks}) ORDER BY submitted_at, id",
+                wanted,
+            )
+        return [row_to_job(row, cursor.description) for row in cursor.fetchall()]
+
+    def find_jobs_by_prefix(self, prefix: str) -> list[dict[str, Any]]:
+        """Jobs whose id starts with *prefix* (compared literally, not as a pattern)."""
+        if not prefix:
+            return []
+        cursor = self._conn.execute(
+            "SELECT * FROM jobs WHERE substr(id, 1, ?) = ? ORDER BY id",
+            (len(prefix), prefix),
+        )
         return [row_to_job(row, cursor.description) for row in cursor.fetchall()]
 
     def transitions(self, job_id: str) -> list[dict[str, Any]]:
@@ -117,9 +201,22 @@ class Repository:
         *,
         reason: Mapping[str, Any] | None = None,
         occurred_at: str | None = None,
-    ) -> None:
-        """Record one validated transition and update the job's stored state atomically."""
-        from_state = self.get_job(job_id)["state"] if self.get_job(job_id) else None
+        updates: Mapping[str, Any] | None = None,
+        event: Mapping[str, Any] | None = None,
+    ) -> int | None:
+        """Record one transition atomically, with optional column updates and an event.
+
+        The transition row, the job's state, any *updates*, and the optional
+        *event* (``type``, ``dedupe_key``, optional ``payload``) commit together
+        or not at all. Lifecycle validation is the caller's job (the
+        supervisor validates through :mod:`gpu_run.lifecycle`). Returns the
+        event id when an event was recorded.
+        """
+        job = self.get_job(job_id)
+        from_state = job["state"] if job else None
+        when = occurred_at or _utc_now()
+        assignments, values = _assignments(dict(updates or {}))
+        event_id: int | None = None
         with self._conn:
             self._conn.execute(
                 """
@@ -127,15 +224,22 @@ class Repository:
                     (job_id, from_state, to_state, occurred_at, reason_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (
-                    job_id,
-                    from_state,
-                    to_state,
-                    occurred_at or _utc_now(),
-                    _dumps(dict(reason or {})),
-                ),
+                (job_id, from_state, to_state, when, _dumps(dict(reason or {}))),
             )
-            self._conn.execute("UPDATE jobs SET state = ? WHERE id = ?", (to_state, job_id))
+            set_clause = "state = ?" + (f", {assignments}" if assignments else "")
+            self._conn.execute(
+                f"UPDATE jobs SET {set_clause} WHERE id = ?",
+                (to_state, *values, job_id),
+            )
+            if event is not None:
+                event_id = self._insert_event_row(
+                    job_id,
+                    str(event["type"]),
+                    dedupe_key=str(event["dedupe_key"]),
+                    payload=event.get("payload"),
+                    occurred_at=when,
+                )
+        return event_id
 
     # ---- events ----
 
@@ -149,22 +253,42 @@ class Repository:
         occurred_at: str | None = None,
     ) -> int:
         """Insert an event and return its id, raising :class:`DuplicateEvent` on a duplicate key."""
+        with self._conn:
+            return self._insert_event_row(
+                job_id,
+                event_type,
+                dedupe_key=dedupe_key,
+                payload=payload,
+                occurred_at=occurred_at,
+            )
+
+    def _insert_event_row(
+        self,
+        job_id: str | None,
+        event_type: str,
+        *,
+        dedupe_key: str,
+        payload: Mapping[str, Any] | None,
+        occurred_at: str | None,
+    ) -> int:
+        """Insert one event inside the caller's transaction."""
         try:
-            with self._conn:
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO events (job_id, event_type, occurred_at, payload_json, dedupe_key)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        job_id,
-                        event_type,
-                        occurred_at or _utc_now(),
-                        _dumps(dict(payload or {})),
-                        dedupe_key,
-                    ),
-                )
+            cursor = self._conn.execute(
+                """
+                INSERT INTO events (job_id, event_type, occurred_at, payload_json, dedupe_key)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    event_type,
+                    occurred_at or _utc_now(),
+                    _dumps(dict(payload or {})),
+                    dedupe_key,
+                ),
+            )
         except sqlite3.IntegrityError as exc:
+            if "UNIQUE" not in str(exc):
+                raise
             raise DuplicateEvent(
                 f"event {event_type!r} with dedupe_key {dedupe_key!r} already exists"
             ) from exc
@@ -225,4 +349,24 @@ def row_to_job(
     record["argv"] = json.loads(record.pop("argv_json"))
     record["env_redacted"] = json.loads(record.pop("env_redacted_json"))
     record["uses_shell"] = bool(record["uses_shell"])
+    for field, column in _JSON_FIELDS.items():
+        raw = record.pop(column, None)
+        record[field] = json.loads(raw) if raw is not None else None
     return record
+
+
+def _assignments(fields: Mapping[str, Any]) -> tuple[str, list[Any]]:
+    """Build a safe ``SET`` clause from allow-listed field names."""
+    unknown = set(fields) - _UPDATABLE_COLUMNS
+    if unknown:
+        raise ValueError(f"cannot update job columns: {sorted(unknown)}")
+    parts: list[str] = []
+    values: list[Any] = []
+    for field, value in fields.items():
+        if field in _JSON_FIELDS:
+            parts.append(f"{_JSON_FIELDS[field]} = ?")
+            values.append(_dumps(value) if value is not None else None)
+        else:
+            parts.append(f"{field} = ?")
+            values.append(value)
+    return ", ".join(parts), values

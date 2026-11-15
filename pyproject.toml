@@ -5,7 +5,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.poetry]
 name = "gpu-run"
 version = "0.1.0"
-description = "Single-host, per-user job supervisor for long-running machine-learning workloads on a private NVIDIA GPU server"
+description = "Shared GPU manager for multi-user NVIDIA GPU servers: leases, queueing, access control, and durable job supervision"
 authors = ["GPU-Runner contributors"]
 license = "MIT"
 readme = "README.md"
@@ -27,6 +27,7 @@ pytest-timeout = ">=2.3,<3.0"
 gpu-run = "gpu_run.cli:app"
 gpu-run-supervisor = "gpu_run.supervisor:main"
 gpu-run-wrapper = "gpu_run.wrapper:wrapper_main"
+gpu-broker = "gpu_run.broker.server:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

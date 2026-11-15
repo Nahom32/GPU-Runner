@@ -110,3 +110,98 @@ def test_outbox_insert(tmp_path):
         assert [d["id"] for d in deliveries] == [delivery_id]
         assert deliveries[0]["provider"] == "telegram"
         assert deliveries[0]["state"] == "PENDING"
+
+def test_create_job_stores_multi_user_fields(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        repo.create_job(_job(job_id="parent"))
+        job_id = repo.create_job(
+            _job(
+                job_id="child",
+                gpus_requested=2,
+                gpu_ids_requested=[0, 1],
+                limits={"walltime_seconds": 3600},
+                env_allowlist=["HF_HOME"],
+                parent_job_id="parent",
+            )
+        )
+        stored = repo.get_job(job_id)
+    assert stored["gpus_requested"] == 2
+    assert stored["gpu_ids_requested"] == [0, 1]
+    assert stored["limits"] == {"walltime_seconds": 3600}
+    assert stored["env_allowlist"] == ["HF_HOME"]
+    assert stored["parent_job_id"] == "parent"
+    assert stored["gpu_uuids"] is None
+    assert stored["lease_id"] is None
+
+
+def test_update_job_sets_columns(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        repo.update_job(job_id, lease_id="L1", gpu_uuids=["GPU-a"], end_reason="user_stop")
+        stored = repo.get_job(job_id)
+    assert stored["lease_id"] == "L1"
+    assert stored["gpu_uuids"] == ["GPU-a"]
+    assert stored["end_reason"] == "user_stop"
+
+
+def test_update_job_rejects_unknown_columns(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        with pytest.raises(ValueError):
+            repo.update_job(job_id, state="RUNNING")
+        with pytest.raises(ValueError):
+            repo.update_job(job_id, **{"name; DROP TABLE jobs": "x"})
+
+
+def test_transition_applies_updates_and_event_atomically(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        repo.transition(
+            job_id,
+            "STARTING",
+            updates={"pid": 42, "started_at": NOW},
+            event={"type": "JOB_STARTED", "dedupe_key": f"{job_id}:JOB_STARTED"},
+            occurred_at=NOW,
+        )
+        stored = repo.get_job(job_id)
+        assert stored["state"] == "STARTING"
+        assert stored["pid"] == 42
+        assert repo.events(job_id) == ["JOB_STARTED"]
+
+
+def test_duplicate_event_rolls_back_the_whole_transition(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        job_id = repo.create_job(_job())
+        repo.insert_event(job_id, "JOB_STARTED", dedupe_key="dup", occurred_at=NOW)
+        with pytest.raises(DuplicateEvent):
+            repo.transition(
+                job_id,
+                "STARTING",
+                updates={"pid": 42},
+                event={"type": "JOB_STARTED", "dedupe_key": "dup"},
+                occurred_at=NOW,
+            )
+        stored = repo.get_job(job_id)
+        assert stored["state"] == "SUBMITTED"
+        assert stored["pid"] is None
+        assert repo.transitions(job_id) == []
+
+
+def test_find_jobs_by_prefix(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        repo.create_job(_job(job_id="01AAA"))
+        repo.create_job(_job(job_id="01AAB"))
+        repo.create_job(_job(job_id="01BBB"))
+        assert [j["id"] for j in repo.find_jobs_by_prefix("01AA")] == ["01AAA", "01AAB"]
+        assert [j["id"] for j in repo.find_jobs_by_prefix("01B")] == ["01BBB"]
+        assert repo.find_jobs_by_prefix("02") == []
+        # LIKE wildcards in user input are literal.
+        assert repo.find_jobs_by_prefix("%") == []
+
+
+def test_list_jobs_filters_by_state(tmp_path):
+    with Repository.open(tmp_path / "repo.db") as repo:
+        repo.create_job(_job(job_id="a", state="RUNNING"))
+        repo.create_job(_job(job_id="b", state="SUCCEEDED"))
+        assert [j["id"] for j in repo.list_jobs(states=["RUNNING", "QUEUED"])] == ["a"]
+        assert [j["id"] for j in repo.list_jobs()] == ["a", "b"]

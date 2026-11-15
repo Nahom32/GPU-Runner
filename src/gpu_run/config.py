@@ -11,7 +11,7 @@ import tomllib
 from pathlib import Path
 from typing import Iterable, Mapping
 
-from pydantic import BaseModel, ConfigDict, ValidationError, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 REDACTED = "[redacted]"
 
@@ -22,11 +22,38 @@ class ConfigError(Exception):
     """Raised when configuration cannot be read, parsed, or validated."""
 
 
+DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "CUDA_HOME",
+    "HF_HOME",
+)
+"""Variables copied from the submitting shell into a job's environment.
+
+``CUDA_VISIBLE_DEVICES`` is deliberately absent: it is always set from the
+GPU lease, never inherited.
+"""
+
+
 class ServerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = "local"
-    socket_path: str = "~/.local/state/gpu-run/supervisor.sock"
+    state_dir: str = "~/.local/state/gpu-run"
+    socket_path: str | None = None
+    broker_socket: str = "/run/gpu-run/broker.sock"
 
 
 class MonitorConfig(BaseModel):
@@ -34,9 +61,13 @@ class MonitorConfig(BaseModel):
 
     interval_seconds: float = 10
     retention_days: int = 14
-    stall_timeout_seconds: float = 900
-    stall_max_cpu_percent: float = 1.0
-    require_no_log_growth: bool = True
+
+
+class JobsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stop_grace_seconds: float = 10
+    env_allowlist: list[str] = list(DEFAULT_ENV_ALLOWLIST)
 
 
 class LogConfig(BaseModel):
@@ -54,31 +85,19 @@ class TelegramConfig(BaseModel):
     chat_id_env: str = "GPU_RUN_TELEGRAM_CHAT_ID"
 
 
-class EmailConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool = False
-    host: str = ""
-    port: int = 587
-    username_env: str = "GPU_RUN_SMTP_USERNAME"
-    password_env: str = "GPU_RUN_SMTP_PASSWORD"
-    from_address: str = ""
-    to_addresses: list[str] = []
-    starttls: bool = True
-
-
 class NotificationsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled_events: list[str] = [
+        "JOB_STARTED",
         "JOB_SUCCEEDED",
         "JOB_FAILED",
         "JOB_LOST",
-        "CUDA_OOM_SUSPECTED",
+        "JOB_TIMED_OUT",
+        "JOB_PREEMPTED",
     ]
     max_attempts: int = 8
     telegram: TelegramConfig = TelegramConfig()
-    email: EmailConfig = EmailConfig()
 
 
 class Config(BaseModel):
@@ -86,8 +105,25 @@ class Config(BaseModel):
 
     server: ServerConfig = ServerConfig()
     monitor: MonitorConfig = MonitorConfig()
+    jobs: JobsConfig = JobsConfig()
     logs: LogConfig = LogConfig()
     notifications: NotificationsConfig = NotificationsConfig()
+
+    def state_dir(self) -> Path:
+        """The per-user state directory, with ``~`` expanded."""
+        return Path(self.server.state_dir).expanduser()
+
+    def database_path(self) -> Path:
+        return self.state_dir() / "gpu-run.db"
+
+    def jobs_dir(self) -> Path:
+        return self.state_dir() / "jobs"
+
+    def socket_path(self) -> Path:
+        """The supervisor socket: explicit ``socket_path`` or ``<state_dir>/supervisor.sock``."""
+        if self.server.socket_path:
+            return Path(self.server.socket_path).expanduser()
+        return self.state_dir() / "supervisor.sock"
 
 
 class _JobOverridesModel(BaseModel):
@@ -161,8 +197,6 @@ def secret_env_names(config: Config) -> set[str]:
     names = {
         config.notifications.telegram.token_env,
         config.notifications.telegram.chat_id_env,
-        config.notifications.email.username_env,
-        config.notifications.email.password_env,
     }
     return {name for name in names if name}
 

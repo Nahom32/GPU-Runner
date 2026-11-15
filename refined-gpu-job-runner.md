@@ -2,127 +2,141 @@
 
 ## 1. Summary
 
-GPU Job Runner is a single-host, per-user job supervisor for long-running machine-learning workloads on a private NVIDIA GPU server.
+GPU Job Runner is a shared GPU manager for a single multi-user Linux server, such as a research lab's GPU box. It sits between "everyone runs `nvidia-smi` and asks on Slack" and "install Slurm".
 
 It provides:
 
-- a command-line interface for starting and controlling jobs;
-- durable job, event, and resource records in SQLite;
-- captured and rotated standard-output and standard-error logs;
-- GPU and host monitoring;
-- notifications for terminal states and selected failures; and
-- recovery after the CLI, supervisor, or host restarts.
+- a command-line interface for submitting and controlling long-running jobs;
+- a system-wide **GPU broker** that queues requests and grants exclusive GPU leases;
+- **admin-managed access control** based on Unix users and groups;
+- per-job **resource limits** (GPU count, wall-clock time, CPU, RAM, GPU memory);
+- detection of GPU use that bypasses the broker;
+- durable job, event, lease, and audit records in SQLite;
+- captured and rotated stdout and stderr logs;
+- GPU and host monitoring, plus a shared view of who is using what;
+- notifications when a queued job starts and when a job finishes; and
+- recovery after the CLI, a supervisor, the broker, or the host restarts.
 
-The server initiates all notification traffic through outbound connections. No public inbound port, hosted control plane, or web dashboard is required.
+All traffic is local, over Unix-domain sockets, except outbound notification requests. There is no TCP listener, hosted control plane, or web dashboard.
 
-This project is intentionally a **single-server job supervisor**, not a cluster scheduler or full experiment-tracking platform.
+This project is a **single-host** GPU manager. It is not a cluster scheduler or an experiment-tracking platform.
 
 ## 2. Product decisions
 
-The first release makes the following decisions explicit:
-
-| Area              | Decision                                                          |
-| ----------------- | ----------------------------------------------------------------- |
-| Runtime topology  | One host, one OS user, one local supervisor process               |
-| Control path      | CLI communicates with the supervisor through a Unix-domain socket |
-| Process model     | Each job runs in its own process group                            |
-| Storage           | SQLite in WAL mode, written only by the supervisor                |
-| Logs              | Append-only files with size-based rotation                        |
-| GPU support       | NVIDIA GPUs through NVML; CPU-only jobs remain valid              |
-| Notifications     | Telegram first; SMTP email second                                 |
-| Configuration     | TOML file plus environment variables for secrets                  |
-| Remote access     | SSH for commands; outbound HTTPS/SMTP for notifications           |
-| Distribution      | Signed APT repository and versioned Homebrew tap                  |
-| Supported runtime | Debian/Ubuntu and Homebrew on Linux; macOS is CPU-only            |
-
-The supervisor is the source of truth. The CLI is a thin client and does not need to remain open after starting a job.
+| Area             | Decision                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------- |
+| Runtime topology | One host, many OS users: one system broker plus one supervisor per user               |
+| Control path     | CLI → own supervisor (user socket); supervisor → broker (shared system socket)        |
+| Identity         | Kernel-provided peer credentials on the socket; no passwords or tokens                |
+| Authorization    | Unix groups (`gpu-users`, `gpu-admins`, lab groups) plus an admin-owned policy file   |
+| GPU allocation   | Exclusive whole-GPU leases, identified by GPU UUID                                    |
+| Scheduling       | First-fit queue with per-user and per-group limits and a starvation guard             |
+| Enforcement      | Cooperative by default with detection; optional strict mode later                     |
+| Process model    | Each job runs in its own transient systemd user scope (process-group fallback)        |
+| Storage          | SQLite in WAL mode; each daemon writes only its own database                          |
+| Logs             | Append-only files with size-based rotation, written directly by the job process       |
+| GPU support      | NVIDIA GPUs through NVML                                                               |
+| Notifications    | Telegram                                                                              |
+| Configuration    | Admin TOML policy file; per-user TOML config; secrets from environment variables      |
+| Language         | Python 3.11+ for every component (see section 13)                                     |
+| Distribution     | `pip`/`pipx` install plus systemd unit files; OS packages deferred                    |
+| Supported OS     | Linux with systemd and cgroup v2; macOS for development and tests only                |
 
 ## 3. Goals and non-goals
 
 ### Goals
 
+- Stop users from fighting over GPUs: every GPU has at most one leaseholder at a time.
+- Let a lab admin decide who may use which GPUs, how many, and for how long, without writing code.
 - Reliably start, observe, stop, and recover long-running jobs.
 - Preserve logs and final status after an SSH session disconnects.
-- Record resource usage without requiring changes to training code.
-- Emit durable, deduplicated events.
+- Answer "who is using GPU 3, and why hasn't my job started?" from one command.
+- Detect and report GPU use outside the broker.
 - Deliver useful notifications with retries and visible delivery failures.
-- Install, upgrade, and uninstall cleanly through APT or Homebrew.
-- Remain easy to operate on one private server.
+- Remain easy to install and operate on one server.
 
 ### Non-goals for version 1
 
-- Multi-host scheduling or remote command execution.
-- Queueing, priorities, quotas, or automatic GPU placement.
-- Containers, Kubernetes, Slurm, or cloud provisioning.
-- A web dashboard or public API.
-- Framework-specific metric tracking.
-- Automatic checkpoint discovery.
-- Perfect diagnosis of CUDA out-of-memory errors or application stalls.
+- Multi-host scheduling.
+- Sharing one GPU between several jobs (fractional GPUs, MPS, time slicing).
+- Priority preemption, fair-share accounting, or billing.
+- Containers, Kubernetes, or Slurm integration.
+- A web dashboard or network API.
+- Framework-specific metric tracking or checkpoint discovery.
+- Signed APT repository or Homebrew distribution.
+- Making bypass impossible in the default mode (see section 5, trust model).
 
 ## 4. User experience
 
-Use `--` to separate runner options from the program and its arguments:
+### 4.1 Researchers
 
 ```bash
-gpu-run submit --name wiki-train --gpu 0 -- python train.py --epochs 100
+gpu-run submit --name wiki-train --gpus 2 --time 48h -- python train.py --epochs 100
 ```
-
-Example response:
 
 ```
 Submitted job 01J9Q7A6Q6K4M7YFM2P0CXH1TP (wiki-train)
-State: RUNNING
+State: QUEUED (position 2; waiting for 2 GPUs in nlp-lab's pool)
 Logs: ~/.local/state/gpu-run/jobs/01J9Q7A6Q6K4M7YFM2P0CXH1TP/
 ```
+
+`--` separates runner options from the program and its arguments. Requesting specific GPUs (`--gpu-ids 0,1`) is allowed but discouraged, because it reduces the scheduler's options.
 
 Common commands:
 
 ```bash
-gpu-run list
-gpu-run status 01J9Q7A6Q6K4M7YFM2P0CXH1TP
-gpu-run logs --follow 01J9Q7A6Q6K4M7YFM2P0CXH1TP
-gpu-run metrics 01J9Q7A6Q6K4M7YFM2P0CXH1TP
-gpu-run stop --grace-period 30 01J9Q7A6Q6K4M7YFM2P0CXH1TP
-gpu-run kill 01J9Q7A6Q6K4M7YFM2P0CXH1TP
-gpu-run retry 01J9Q7A6Q6K4M7YFM2P0CXH1TP
+gpu-run gpus                 # every GPU: holder, job, utilization, memory, queue
+gpu-run queue                # pending requests and why each one is waiting
+gpu-run list                 # your jobs
+gpu-run status <job-id>
+gpu-run logs --follow <job-id>
+gpu-run metrics <job-id>
+gpu-run stop --grace-period 30 <job-id>
+gpu-run kill <job-id>
+gpu-run retry <job-id>
+gpu-run limits               # your effective policy limits and current usage
 gpu-run doctor
 ```
 
-`logs --follow` replaces the ambiguous idea of attaching to a job. Interactive TTY jobs are outside the version 1 scope.
+Example `gpu-run gpus` output:
 
-### 4.1 Install with APT
+```
+GPU  MODEL      HOLDER  JOB                 UTIL  MEM            STATE
+0    A6000      alice   wiki-train (2d 3h)  97%   41.2/48.0 GiB  leased
+1    A6000      alice   wiki-train (2d 3h)  95%   40.9/48.0 GiB  leased
+2    A6000      -       -                   0%    0.3/48.0 GiB   free
+3    A6000      -       -                   88%   22.1/48.0 GiB  UNLEASED USE (bob, pid 81234)
+4    RTX 4090   -       -                   -     -              drained (maintenance)
 
-The project publishes a signed APT repository. Setup documentation must instruct users to verify the repository signing-key fingerprint before trusting it.
-
-```bash
-curl -fsSLo /tmp/gpu-run-archive-keyring.gpg \
-  https://packages.example.com/gpu-run-archive-keyring.gpg
-sudo install -m 0644 /tmp/gpu-run-archive-keyring.gpg \
-  /usr/share/keyrings/gpu-run-archive-keyring.gpg
-
-echo "deb [signed-by=/usr/share/keyrings/gpu-run-archive-keyring.gpg] https://packages.example.com/apt stable main" \
-  | sudo tee /etc/apt/sources.list.d/gpu-run.list >/dev/null
-
-sudo apt update
-sudo apt install gpu-run
+Queue: 1 request (carol, 2 GPUs, waiting 14m: vision-lab pool full)
 ```
 
-The released project must replace `packages.example.com` with its real package host and publish the expected key fingerprint on a separately controlled HTTPS page.
-
-### 4.2 Install with Homebrew
-
-Version 1 ships through a project-owned tap:
+### 4.2 Lab admins
 
 ```bash
-brew tap OWNER/tap
-brew install gpu-run
+gpu-run admin status                 # all users, leases, queue, policy version
+gpu-run admin policy check FILE      # validate a policy file offline
+gpu-run admin reload                 # apply /etc/gpu-run/policy.toml
+gpu-run admin drain 3                # stop granting GPU 3 (existing lease runs out)
+gpu-run admin undrain 3
+gpu-run admin kill <job-id>          # any user's job
+gpu-run admin preempt <job-id>       # stop it and queue a linked copy
+gpu-run admin audit --since 7d
 ```
 
-Admission to `homebrew-core` is a later distribution goal and is not required for version 1.
+Adding a user is an ordinary group change: `usermod -aG gpu-users,nlp-lab alice`.
 
-### 4.3 Start the per-user service
+### 4.3 Installation
 
-Package installation does not silently start a daemon for whichever user invoked `sudo`. After either installation method, each user explicitly installs and starts their service:
+The admin installs the package system-wide and enables the broker:
+
+```bash
+sudo pipx install --global gpu-run      # or a pip install into /opt/gpu-run
+sudo gpu-run admin setup                # system user, groups, directories, unit file, example policy
+sudo systemctl enable --now gpu-broker
+```
+
+Each user then starts their own supervisor once:
 
 ```bash
 gpu-run service install
@@ -130,566 +144,555 @@ gpu-run service start
 gpu-run doctor
 ```
 
-On Linux, these commands manage a systemd user unit. On macOS, they manage a LaunchAgent. The Homebrew formula may additionally expose:
-
-```bash
-brew services start gpu-run
-```
-
-APT and Homebrew upgrades must preserve configuration, state, job logs, and the SQLite database. Uninstalling the package must stop installed service definitions but must not delete user data. Data removal requires a separate explicit command.
-
-### 4.4 Distribution and release engineering
-
-Every tagged release produces immutable artifacts from the same source commit:
-
-- `.deb` packages for supported Debian and Ubuntu architectures;
-- platform archives consumed by the Homebrew formula;
-- SHA-256 checksum files;
-- a software bill of materials;
-- release notes and database-migration notes; and
-- signatures or attestations for published artifacts.
-
-The preferred package payload is a self-contained executable so the project does not depend on the host’s Python environment. The APT package also includes shell completions, documentation, and the service template. The Homebrew formula installs the same versioned executable and defines a service stanza.
-
-Initial platform support:
-
-| Package target               | Support level                                           |
-| ---------------------------- | ------------------------------------------------------- |
-| Debian/Ubuntu `amd64`        | Required; full NVIDIA GPU functionality                 |
-| Debian/Ubuntu `arm64`        | Optional until CI and hardware validation exist         |
-| Homebrew Linux `x86_64`      | Required; full GPU functionality when NVML is available |
-| Homebrew macOS Apple silicon | Supported for CPU-only jobs and development             |
-| Homebrew macOS Intel         | Best effort                                             |
-
-Homebrew availability must not imply NVIDIA GPU support on macOS. `gpu-run doctor` reports this limitation clearly, and missing NVML remains a non-fatal capability check.
-
-#### APT repository requirements
-
-The APT repository must:
-
-- publish signed `InRelease` metadata;
-- use a dedicated offline-controlled signing key;
-- provide a documented key-rotation procedure;
-- retain at least the current and previous stable package versions;
-- avoid deprecated `apt-key` instructions;
-- declare supported architectures and minimum distributions; and
-- validate install, upgrade, rollback, and uninstall behavior in clean containers.
-
-Package scripts must be non-interactive and idempotent. They must never delete user state or start a per-user supervisor from a root maintainer script.
-
-#### Homebrew tap requirements
-
-The project-owned tap contains a versioned `Formula/gpu-run.rb` with:
-
-- immutable release URLs;
-- SHA-256 checksums;
-- platform and architecture selection;
-- a service stanza;
-- shell completions; and
-- a formula test that runs `gpu-run --version` and a temporary-state smoke test.
-
-Release automation updates the formula only after its referenced artifacts have been published and verified. The formula must not install from a mutable branch.
-
-#### Versioning and upgrades
-
-The project uses semantic versioning. Database migrations run automatically on supervisor startup only after a backup succeeds. A package downgrade is refused when the installed binary cannot read the current schema; documented rollback restores the matching database backup.
-
-The CLI and supervisor perform a protocol-version handshake. During a package upgrade, they must either communicate safely or return a clear restart-required error.
-
-#### Release pipeline
-
-A release is published only after the pipeline:
-
-1. builds artifacts in clean, pinned environments;
-2. runs unit, integration, packaging, and migration tests;
-3. generates checksums and the software bill of materials;
-4. signs or attests the artifacts;
-5. publishes immutable release archives;
-6. publishes and signs the APT repository metadata;
-7. updates and tests the Homebrew formula; and
-8. performs fresh-install and upgrade smoke tests from both channels.
-
-Publishing uses short-lived, least-privilege CI credentials. A failed channel publication must be visible and retryable without rebuilding different bytes for the same version.
+Upgrades preserve the policy file, configuration, databases, and logs. Uninstalling stops the services but never deletes user data. Data removal needs a separate explicit command.
 
 ## 5. Architecture
 
 ```
-CLI
- │
- │ Unix-domain socket
- ▼
-Supervisor ──► Process group ──► Training process and children
- │                    │
- ├──► SQLite          ├──► stdout.log
- ├──► NVML sampler    └──► stderr.log
- ├──► Event rules
- └──► Notification outbox ──► Telegram / SMTP
+ alice's shell            bob's shell
+     │ gpu-run CLI            │ gpu-run CLI
+     ▼ ~/…/supervisor.sock    ▼
+ alice's supervisor       bob's supervisor        (systemd user services, run as each user)
+     │   │                    │   │
+     │   └─► job scopes ──────┼───┼──► training processes (CUDA_VISIBLE_DEVICES = leased UUIDs)
+     │                        │   │
+     └──────── /run/gpu-run/broker.sock ──────┐
+                                              ▼
+                                         gpu-broker                (system service)
+                                          ├─► policy.toml (read-only)
+                                          ├─► broker.db (leases, queue, audit)
+                                          ├─► NVML inventory and policing sampler
+                                          └─► admin notification outbox ──► Telegram
 ```
 
-### 5.1 CLI
+### 5.1 Trust model
 
-The CLI validates input, sends a local request to the supervisor, and formats the response. It never writes directly to SQLite.
+The default **cooperative mode** assumes a trusted lab: people use `gpu-run` because it helps them, not because they are forced to.
 
-If the supervisor is unavailable, the CLI returns an actionable error and points to `gpu-run doctor`. Installation provides a user-service template for systemd on Linux and launchd on macOS. A foreground supervisor command remains available for development and unsupported init systems:
+- Leases, quotas, and reservations bind every job that goes through `gpu-run`.
+- `CUDA_VISIBLE_DEVICES` and per-user CPU/RAM scopes are applied by the user's own supervisor. A determined user can bypass them.
+- The broker **detects** bypass: any process on a GPU whose owner does not hold a lease on that GPU is reported to the admin and shown in `gpu-run gpus`.
 
-```bash
-gpu-run supervisor
-```
+**Strict mode** (milestone 7, optional) adds kernel enforcement of GPU device access. It requires the broker to run as root. Until it ships, the documentation must say plainly that cooperative mode detects bypass but does not prevent it.
 
-### 5.2 Supervisor
+### 5.2 CLI
 
-The supervisor owns all mutable state and is responsible for:
+The CLI validates input, sends one request to the calling user's supervisor (or to the broker for `gpus`, `queue`, `limits`, and `admin` commands), and formats the response. It never writes to a database directly.
+
+If a daemon is unavailable, the CLI returns an actionable error that points to `gpu-run doctor`.
+
+### 5.3 Per-user supervisor
+
+The supervisor runs as the user, as a systemd user service. It owns that user's jobs and is responsible for:
 
 - allocating sortable, collision-resistant job IDs;
-- spawning jobs without invoking a shell by default;
-- assigning each job a process group;
-- capturing logs;
+- requesting a lease from the broker for every GPU job, and holding the job in `QUEUED` until it is granted;
+- heartbeating its active leases and releasing them when jobs end;
+- spawning jobs without a shell by default, with the leased GPUs exposed through `CUDA_VISIBLE_DEVICES`;
+- applying CPU, RAM, and wall-clock limits from the lease;
+- capturing logs without sitting in the output path;
 - persisting state transitions transactionally;
-- sampling resources;
-- reconciling jobs after restart;
-- applying event rules; and
-- draining the notification outbox.
+- reconciling jobs and leases after a restart;
+- obeying broker instructions to stop a job (admin kill, preemption, policy violation); and
+- draining the user's notification outbox.
 
-Only an explicit `--shell` option may invoke a shell. The stored command must record whether shell execution was used.
+CPU-only jobs (`--gpus 0`) skip the broker entirely and start immediately, though CPU/RAM limits still apply.
 
-### 5.3 Job process
+### 5.4 GPU broker
 
-The supervisor starts the submitted executable with:
+The broker runs as a system service under a dedicated `gpu-run` system account (root only in strict mode). It never executes user code. It is responsible for:
+
+- identifying callers from socket peer credentials and resolving their Unix groups;
+- loading, validating, and hot-reloading the policy file;
+- keeping the GPU inventory (UUID, index, model, memory, drained flag) from NVML;
+- queueing lease requests and granting exclusive leases;
+- expiring leases whose heartbeats stop, after checking that the GPUs are actually idle;
+- sampling NVML to police unleased use and per-lease GPU memory limits;
+- authorizing admin commands and recording an audit trail; and
+- sending admin alerts through its own notification outbox.
+
+### 5.5 Job process
+
+The supervisor starts each job with:
 
 - an explicit argument vector;
 - the requested working directory;
-- a merged environment derived from an allowlisted configuration;
-- separate standard-output and standard-error files; and
-- a new process group.
+- an environment derived from an allowlisted configuration;
+- `CUDA_VISIBLE_DEVICES` set to the leased **GPU UUIDs**, never bare indices, so that CUDA and NVML device ordering can never disagree;
+- `GPU_RUN_JOB_ID` and `GPU_RUN_LEASE_ID` for the job's own use;
+- stdout and stderr opened as files and handed directly to the child, so Python is never in the output path; and
+- a transient systemd user scope (`gpu-run-<job-id>.scope`) carrying `MemoryMax`, `CPUQuota`, and `TasksMax`. If the host does not delegate those cgroup controllers to user managers, the job falls back to a plain process group and `doctor` warns that CPU/RAM limits are not enforced.
 
-`stop` sends `SIGTERM` to the process group, waits for the grace period, and then sends `SIGKILL` if needed. The resulting terminal state distinguishes user cancellation from application failure.
+`stop` sends `SIGTERM` to every process in the scope (or the process group), waits for the grace period, then sends `SIGKILL`. A scope is the preferred kill target because a child that calls `setsid` cannot leave it.
 
-### 5.4 Monitoring
+Log rotation must not put Python in the output path. The supervisor periodically checks log sizes and rotates using copy-and-truncate.
 
-The sampler records host and device observations at a configurable interval. It gathers:
+### 5.6 Scheduling
 
-- process-tree CPU and resident memory;
-- host memory and disk availability;
-- per-device GPU utilization, memory use, temperature, and power; and
-- NVML compute-process information when available.
+- Every lease request names a GPU count, a wall-clock limit (defaulting from policy), and optionally specific GPU IDs.
+- A request that can never be satisfied under current policy (more GPUs than the user's cap, or a disallowed GPU) is rejected at submit time with the rule that blocked it. No job record is created.
+- Satisfiable requests wait in a single queue. On every change (release, expiry, reload, drain), the broker scans the queue in arrival order and grants the **first request that fits**.
+- **Starvation guard:** once the oldest request has waited longer than `policy.scheduling.reserve_after`, the broker stops granting smaller requests on the GPUs that request could use, until it starts.
+- **Reservations** restrict GPUs to a group for a time window. Before the window opens, the broker stops granting those GPUs to anyone else whose wall-clock limit would overlap it, so the GPUs are free when the window starts. Version 1 never preempts automatically.
+- When a lease is granted, the broker records the effective limits (wall-clock time, CPU, RAM, GPU memory) on the lease. The supervisor applies exactly those values.
 
-GPU-to-job attribution is best effort. Child processes, containers, Multi-Instance GPU, and rapidly exiting processes can make attribution incomplete. Raw device metrics must not be presented as exact per-job usage unless a matching process ID is observed.
+### 5.7 Leases and heartbeats
 
-Metrics retention is bounded. Version 1 keeps high-resolution samples for a configured number of days and may downsample or delete older samples.
+```
+REQUESTED ──► QUEUED ──► ACTIVE ──► RELEASED
+    │            │          ├─────► EXPIRED
+    │            │          └─────► ORPHANED ──► RELEASED
+    └────────────┴──────────────► CANCELLED
+```
 
-### 5.5 Event rules
+- Supervisors keep one persistent connection to the broker and heartbeat every `heartbeat_interval` (default 10 s).
+- If heartbeats stop for `lease_ttl` (default 120 s), the broker checks NVML. If no process owned by the lease holder is on the leased GPUs, the lease becomes `EXPIRED` and the GPUs are freed. If processes remain, the lease becomes `ORPHANED`: the GPUs stay reserved and the admin is alerted. This prevents a crashed supervisor from causing a double booking.
+- A restarted supervisor reclaims its leases by lease ID during recovery. A reclaimed `ORPHANED` lease returns to `ACTIVE`.
+- A restarted broker restores leases from `broker.db` and gives every supervisor one `lease_ttl` to reconnect before applying the expiry rules.
 
-Events are immutable facts derived from state transitions or observations. Each event has a stable deduplication key.
+### 5.8 Policing
 
-Initial event types:
+At the monitoring interval, the broker lists compute processes on every GPU through NVML and maps each PID to its owning user through `/proc`.
 
-- `JOB_STARTED`
-- `JOB_SUCCEEDED`
-- `JOB_FAILED`
-- `JOB_CANCELLED`
-- `JOB_LOST`
-- `CUDA_OOM_SUSPECTED`
-- `JOB_STALL_SUSPECTED`
-- `GPU_HEALTH_WARNING`
+| Condition                                              | Default action                                                    |
+| ------------------------------------------------------ | ----------------------------------------------------------------- |
+| Process on a GPU its owner has no lease on             | `UNLEASED_GPU_USE` event, admin alert, shown in `gpu-run gpus`    |
+| Lease's GPU memory above its `max_gpu_memory`          | `POLICY_VIOLATION` event; `warn` or `kill`, set per policy        |
+| Job exceeds its wall-clock limit (enforced by the supervisor) | `JOB_TIMED_OUT` event; graceful stop, job ends `FAILED`    |
+
+In cooperative mode, the broker cannot signal other users' processes. To kill, it instructs the owning supervisor over the lease connection. If that supervisor is unreachable, the broker alerts the admin instead.
+
+### 5.9 Monitoring
+
+Each supervisor samples its own jobs' process trees (CPU, RSS). The broker samples per-device GPU utilization, memory, temperature, and power, plus per-process GPU memory. `gpu-run metrics` combines both.
+
+GPU-to-job attribution goes through the lease: device metrics on leased GPUs are attributed to the leaseholder's job. Per-process figures are only presented as exact when a matching PID is observed. Metrics retention is bounded.
+
+### 5.10 Events and notifications
+
+Events are immutable facts with a stable deduplication key. Each daemon stores its own events.
+
+Supervisor events (sent to the job's owner):
+
+- `JOB_QUEUED`, `JOB_STARTED`, `JOB_SUCCEEDED`, `JOB_FAILED`, `JOB_CANCELLED`, `JOB_LOST`, `JOB_TIMED_OUT`, `JOB_PREEMPTED`
 - `NOTIFICATION_FAILED`
 
-Events containing `SUSPECTED` are heuristics, not definitive diagnoses.
+Broker events (audit trail and admin alerts):
 
-CUDA out-of-memory detection initially combines non-zero exit status with configurable stderr patterns. Stall detection requires both low activity and no log growth for a configured duration. Both rules support a cooldown and can be disabled per job.
+- `LEASE_GRANTED`, `LEASE_RELEASED`, `LEASE_EXPIRED`, `LEASE_ORPHANED`
+- `REQUEST_DENIED` (with the blocking rule)
+- `UNLEASED_GPU_USE`, `POLICY_VIOLATION`, `GPU_HEALTH_WARNING`
+- `ADMIN_ACTION` (every `admin` command, with the caller), `POLICY_RELOADED`, `POLICY_REJECTED`
 
-### 5.6 Notification outbox
+State changes and notification requests are committed in the same SQLite transaction. A worker drains the outbox with exponential backoff and jitter, a maximum attempt count, provider timeouts, no duplicate delivery per provider and event, and redacted error recording. A notification failure never changes job or lease state.
 
-State changes and notification requests are committed in the same SQLite transaction. A worker delivers pending messages from the outbox.
+Users configure their own Telegram chat for their job events. The admin configures a chat for broker alerts.
 
-Delivery behavior:
+## 6. Access control and policy
 
-- exponential backoff with jitter;
-- a configurable maximum attempt count;
-- provider timeouts;
-- no duplicate delivery for a single provider and event;
-- redacted error recording; and
-- manual retry through the CLI.
+### 6.1 Identity
 
-Notification failure never changes the job’s state.
+- The broker socket `/run/gpu-run/broker.sock` is owned by `gpu-run:gpu-users`, mode `0660`. Only `gpu-users` members can connect.
+- The broker reads the caller's UID from the kernel (`SO_PEERCRED` on Linux; `LOCAL_PEERCRED` on macOS, for development only). The client never asserts its own identity.
+- Group membership is resolved from the system group database on **every** request, so a `usermod` takes effect without a restart.
+- Admin commands require membership in `gpu-admins` (or UID 0). The broker checks this. A client-side flag is never trusted.
+- Each supervisor socket is owned by its user, mode `0600`.
 
-## 6. Job lifecycle
+### 6.2 Policy file
+
+`/etc/gpu-run/policy.toml` is owned by root, mode `0644`, and contains no secrets.
+
+```toml
+version = 1
+
+[scheduling]
+reserve_after = "6h"          # starvation guard
+heartbeat_interval = "10s"
+lease_ttl = "120s"
+
+[defaults]
+gpus = "all"                  # GPUs any gpu-users member may lease
+max_gpus = 1                  # concurrent GPUs held by one user
+max_queued = 4                # pending requests per user
+max_walltime = "24h"
+default_walltime = "12h"
+max_memory = "32G"            # CPU RAM per job (systemd scope)
+max_cpus = 8                  # CPUQuota = 800%
+max_gpu_memory = "none"       # per-lease GPU memory cap; "none" or a size
+gpu_memory_action = "warn"    # warn | kill
+
+[groups.nlp-lab]
+gpus = [0, 1, 2, 3]
+max_gpus = 2
+group_max_gpus = 4            # whole group combined
+max_walltime = "72h"
+
+[groups.vision-lab]
+gpus = [4, 5, 6, 7]
+max_gpus = 4
+
+[users.alice]
+max_gpus = 4
+
+[[reservations]]
+group = "vision-lab"
+gpus = [4, 5]
+from = "2026-11-20T00:00:00Z"
+until = "2026-11-27T00:00:00Z"
+note = "CVPR deadline"
+```
+
+GPUs may be named by index or UUID. The broker resolves indices to UUIDs at load time and records the mapping in the audit event.
+
+### 6.3 Resolution rules
+
+For each field, the effective value is the first match in this order:
+
+1. `[users.<name>]`, if the field is set there.
+2. The caller's groups that set the field. If several do, the **most permissive** value wins, and `gpus` lists are **unioned**.
+3. `[defaults]`.
+
+Group-wide caps (`group_max_gpus`) apply in addition to per-user caps. A request is granted only if it satisfies every applicable cap.
+
+`gpu-run limits` shows the caller's effective values and, for each one, which rule it came from.
+
+### 6.4 Reload safety
+
+- `admin reload` (or `SIGHUP`) parses and validates the new file with the same Pydantic models as `admin policy check`.
+- An invalid file is rejected with `POLICY_REJECTED`, and the previous policy stays in force. A typo must never lock the lab out.
+- A valid file is applied atomically and recorded with its SHA-256 hash and the caller.
+- A policy change never kills running jobs. Queued requests that become unsatisfiable fail with `REQUEST_DENIED` and the blocking rule.
+
+## 7. Job lifecycle
 
 ```
-SUBMITTED ──► STARTING ──► RUNNING ──► SUCCEEDED
-    │             │           ├──────► FAILED
-    │             │           ├──────► CANCELLED
-    │             │           └──────► LOST
-    │             └──────────► FAILED
-    └────────────────────────► CANCELLED
+SUBMITTED ──► QUEUED ──► STARTING ──► RUNNING ──► SUCCEEDED
+    │           │           │            ├──────► FAILED
+    │           │           │            ├──────► CANCELLED
+    │           │           │            └──────► LOST
+    │           │           ├──────────► FAILED
+    │           │           ├──────────► CANCELLED
+    │           │           └──────────► LOST
+    │           ├──────────────────────► FAILED     (request denied after a policy change)
+    │           ├──────────────────────► CANCELLED
+    │           └──────────────────────► LOST
+    ├──────────────────────────────────► CANCELLED
+    └──────────────────────────────────► LOST
 ```
 
-Terminal states are `SUCCEEDED`, `FAILED`, `CANCELLED`, and `LOST`.
+CPU-only jobs go from `SUBMITTED` directly to `STARTING`.
 
-State-transition rules:
+Terminal states are `SUCCEEDED`, `FAILED`, `CANCELLED`, and `LOST`. The rules:
 
 - Every transition is validated and recorded once.
 - `exit_code = 0` produces `SUCCEEDED` unless the job was cancelled.
-- A non-zero exit code or spawn error produces `FAILED`.
-- A user stop or kill request produces `CANCELLED` after the process exits.
-- `LOST` means the supervisor cannot prove the process outcome after reconciliation.
-- Terminal states never transition back to running states; `retry` creates a new job linked to the original.
+- A non-zero exit code, a spawn error, a wall-clock timeout, or a `kill` policy violation produces `FAILED`, with a structured reason.
+- A user stop, admin kill, or preemption produces `CANCELLED` after the process exits.
+- `LOST` means the supervisor cannot prove the outcome after reconciliation.
+- Terminal states never transition again. `retry` and `admin preempt` create a new job linked through `parent_job_id`. A preempted copy re-enters the queue at its original position.
 
-## 7. Restart and recovery
+## 8. Restart and recovery
 
-On startup, the supervisor reconciles every non-terminal job:
+### Supervisor restart
 
-1. Read its PID, process start time, and host boot ID.
+For every non-terminal job:
+
+1. Read its PID, process start time, boot ID, scope name, and lease ID.
 2. Verify that the PID still refers to the same process, not a reused PID.
-3. If the process exists, resume observation without restarting it.
-4. If a durable exit result exists, apply the corresponding terminal state.
-5. Otherwise, mark the job `LOST` and emit one `JOB_LOST` event.
+3. If the process exists, resume observation without restarting it, and reclaim its lease from the broker.
+4. If a durable exit result exists, apply the terminal state and release the lease.
+5. If the job was `QUEUED`, re-attach to its pending request (or resubmit it if the broker lost it).
+6. Otherwise, mark the job `LOST`, emit one `JOB_LOST` event, and release the lease.
 
-The implementation must document one limitation: a plain child process cannot reliably report its exit code to a restarted parent. A small per-job wrapper may therefore persist the exit result atomically before it exits.
+A plain child process cannot reliably report its exit code to a restarted parent. The per-job wrapper therefore persists the exit result atomically before it exits.
 
-## 8. Storage model
+### Broker restart
 
-SQLite runs in WAL mode with foreign keys enabled and a busy timeout. Schema migrations are versioned.
+1. Load the policy. If it is invalid, refuse to start and log why (there is no previous policy to fall back on).
+2. Restore the inventory, the queue, and every non-terminal lease from `broker.db`.
+3. Start a grace window of one `lease_ttl` for supervisors to reconnect and reclaim. Make no grants until the grace window closes or every lease has been reclaimed.
+4. Apply the expiry and orphan rules from section 5.7 to anything left unreclaimed.
 
-### `jobs`
+### Host reboot
 
-| Column                                        | Purpose                                  |
-| --------------------------------------------- | ---------------------------------------- |
-| `id`                                          | Primary key                              |
-| `name`                                        | User-facing name                         |
-| `argv_json`                                   | Exact argument vector                    |
-| `uses_shell`                                  | Whether shell execution was requested    |
-| `state`                                       | Current lifecycle state                  |
-| `cwd`                                         | Working directory                        |
-| `env_redacted_json`                           | Non-secret environment metadata          |
-| `pid` / `process_started_at`                  | Process identity used for reconciliation |
-| `boot_id`                                     | Host boot identity                       |
-| `submitted_at` / `started_at` / `finished_at` | UTC timestamps                           |
-| `exit_code` / `term_signal`                   | Exit result                              |
-| `parent_job_id`                               | Source job when retried                  |
-| `stdout_path` / `stderr_path`                 | Log locations                            |
+A changed boot ID means every process from the previous boot is gone. Supervisors mark running jobs `LOST` unless an exit result exists. The broker expires every `ACTIVE` lease from the previous boot without waiting for the grace window.
 
-### `job_state_transitions`
+## 9. Storage model
 
-| Column                    | Purpose                     |
-| ------------------------- | --------------------------- |
-| `id`                      | Primary key                 |
-| `job_id`                  | Job reference               |
-| `from_state` / `to_state` | Validated transition        |
-| `occurred_at`             | UTC timestamp               |
-| `reason_json`             | Structured, redacted reason |
+SQLite runs in WAL mode with foreign keys and a busy timeout. Schema migrations are versioned, and each runs only after an online backup succeeds.
 
-### `events`
+### 9.1 Supervisor database (per user)
 
-| Column         | Purpose                                  |
-| -------------- | ---------------------------------------- |
-| `id`           | Primary key                              |
-| `job_id`       | Optional job reference                   |
-| `event_type`   | Stable event name                        |
-| `occurred_at`  | UTC timestamp                            |
-| `payload_json` | Versioned structured payload             |
-| `dedupe_key`   | Unique key preventing duplicate emission |
+The version 1 tables `jobs`, `job_state_transitions`, `events`, `metric_samples`, and `notification_deliveries` are kept. Migration 2 adds:
 
-### `metric_samples`
+| Table  | Column                        | Purpose                                         |
+| ------ | ----------------------------- | ----------------------------------------------- |
+| `jobs` | `gpus_requested`              | Requested GPU count                             |
+| `jobs` | `gpu_ids_requested_json`      | Specific GPUs requested, if any                 |
+| `jobs` | `lease_id`                    | Broker lease reference                          |
+| `jobs` | `gpu_uuids_json`              | GPUs actually leased                            |
+| `jobs` | `limits_json`                 | Effective limits copied from the lease          |
+| `jobs` | `scope_unit`                  | systemd scope name, or null for the fallback    |
+| `jobs` | `queued_at`                   | UTC timestamp                                   |
+| `jobs` | `end_reason`                  | `exit`, `timeout`, `policy_violation`, `admin_kill`, `preempted`, … |
 
-| Column                                  | Purpose                        |
-| --------------------------------------- | ------------------------------ |
-| `job_id` / `device_id`                  | Job and optional GPU reference |
-| `sampled_at`                            | UTC timestamp                  |
-| `cpu_percent` / `rss_bytes`             | Process-tree metrics           |
-| `gpu_util_percent` / `gpu_memory_bytes` | GPU metrics                    |
-| `temperature_c` / `power_watts`         | Device metrics                 |
-| `attribution`                           | `job`, `device`, or `unknown`  |
+### 9.2 Broker database (system)
 
-### `notification_deliveries`
+`/var/lib/gpu-run/broker.db`, written only by the broker.
 
-| Column                              | Purpose                                 |
-| ----------------------------------- | --------------------------------------- |
-| `id`                                | Primary key                             |
-| `event_id` / `provider`             | Unique delivery target                  |
-| `state`                             | `PENDING`, `SENDING`, `SENT`, or `DEAD` |
-| `attempt_count` / `next_attempt_at` | Retry control                           |
-| `last_error_redacted`               | Safe diagnostic message                 |
-| `sent_at`                           | Successful delivery time                |
+#### `gpus`
 
-## 9. Files and directories
+| Column              | Purpose                          |
+| ------------------- | -------------------------------- |
+| `uuid`              | Primary key (NVML UUID)          |
+| `index`             | NVML index at last inventory     |
+| `model` / `memory_bytes` | Device description          |
+| `drained`           | Excluded from new grants         |
+| `drained_by` / `drained_at` | Who drained it, and when |
 
-Use platform-appropriate XDG directories:
+#### `leases`
+
+| Column                              | Purpose                                     |
+| ----------------------------------- | ------------------------------------------- |
+| `id`                                | Primary key (sortable ID)                   |
+| `uid` / `username`                  | Holder identity                             |
+| `job_ref`                           | Supervisor job ID                           |
+| `gpus_requested` / `gpu_ids_requested_json` | Request shape                       |
+| `state`                             | Lease state (section 5.7)                   |
+| `limits_json`                       | Effective limits at grant time              |
+| `policy_hash`                       | Policy version that granted it              |
+| `requested_at` / `granted_at` / `ended_at` | UTC timestamps                       |
+| `walltime_deadline`                 | Absolute end of the wall-clock limit        |
+| `last_heartbeat_at`                 | Liveness                                    |
+| `boot_id`                           | Host boot identity                          |
+
+#### `lease_gpus`
+
+| Column     | Purpose                                                            |
+| ---------- | ------------------------------------------------------------------ |
+| `lease_id` | Lease reference                                                    |
+| `gpu_uuid` | GPU reference                                                      |
+| `active`   | 1 while the lease holds the GPU; a partial unique index on (`gpu_uuid`) where `active = 1` makes double booking impossible at the database level |
+
+#### `audit_events`
+
+The same shape as the supervisor's `events` table, plus `actor_uid` and `actor_username`.
+
+#### `policy_versions`
+
+`hash`, `loaded_at`, `loaded_by`, `path`, `accepted` (boolean), `error_redacted`.
+
+#### `gpu_samples` and `notification_deliveries`
+
+The same shapes as the supervisor's metric and outbox tables, keyed by `gpu_uuid` and audit event.
+
+## 10. Files and directories
+
+System (broker):
+
+```
+/etc/gpu-run/policy.toml                  root:root        0644
+/etc/gpu-run/broker.toml                  root:gpu-run     0640   (notification settings; secrets from env)
+/var/lib/gpu-run/broker.db                gpu-run:gpu-run  0600
+/run/gpu-run/broker.sock                  gpu-run:gpu-users 0660
+/etc/systemd/system/gpu-broker.service
+```
+
+Per user (supervisor), using XDG directories:
 
 ```
 ~/.config/gpu-run/config.toml
 ~/.local/state/gpu-run/gpu-run.db
+~/.local/state/gpu-run/supervisor.sock
 ~/.local/state/gpu-run/jobs/<job-id>/stdout.log
 ~/.local/state/gpu-run/jobs/<job-id>/stderr.log
-~/.cache/gpu-run/
+~/.config/systemd/user/gpu-run.service
 ```
 
-State directories and secret-bearing configuration must be created with permissions that deny access to other users.
+Per-user state directories and secret-bearing configuration are created with permissions that deny access to other users.
 
-## 10. Configuration
+## 11. Configuration
 
-Example `~/.config/gpu-run/config.toml`:
+Per-user `~/.config/gpu-run/config.toml`:
 
 ```toml
 [server]
-name = "gpu-server-01"
+broker_socket = "/run/gpu-run/broker.sock"
 socket_path = "~/.local/state/gpu-run/supervisor.sock"
 
 [monitor]
 interval_seconds = 10
 retention_days = 14
-stall_timeout_seconds = 900
-stall_max_cpu_percent = 1.0
-require_no_log_growth = true
 
 [logs]
 max_bytes = 104857600
 backup_count = 3
 
 [notifications]
-enabled_events = ["JOB_SUCCEEDED", "JOB_FAILED", "JOB_LOST", "CUDA_OOM_SUSPECTED"]
+enabled_events = ["JOB_STARTED", "JOB_SUCCEEDED", "JOB_FAILED", "JOB_LOST", "JOB_TIMED_OUT", "JOB_PREEMPTED"]
 max_attempts = 8
 
 [notifications.telegram]
 enabled = true
 token_env = "GPU_RUN_TELEGRAM_BOT_TOKEN"
 chat_id_env = "GPU_RUN_TELEGRAM_CHAT_ID"
-
-[notifications.email]
-enabled = false
-host = "smtp.example.com"
-port = 587
-username_env = "GPU_RUN_SMTP_USERNAME"
-password_env = "GPU_RUN_SMTP_PASSWORD"
-from_address = "gpu-run@example.com"
-to_addresses = ["user@example.com"]
-starttls = true
 ```
 
-Secrets are read from named environment variables or a future secret-provider interface. Secret values must never appear in the database, logs, process listings, diagnostic output, or notifications.
+`JOB_STARTED` notifications are sent only for jobs that waited in the queue. Users can raise their own limits only up to what the policy allows. The per-user config cannot override the policy.
 
-## 11. Technology choices
+Secrets are read from named environment variables. Secret values must never appear in a database, a log, a process listing, diagnostic output, or a notification.
 
-| Concern                     | Choice                                                    |
-| --------------------------- | --------------------------------------------------------- |
-| Language                    | Python 3.11+                                              |
-| CLI                         | Typer                                                     |
-| Local protocol              | Versioned JSON messages over a Unix-domain socket         |
-| Database                    | SQLite using the standard `sqlite3` module initially      |
-| GPU monitoring              | NVIDIA Management Library through `nvidia-ml-py`          |
-| Host monitoring             | `psutil`                                                  |
-| Configuration               | TOML through `tomllib`                                    |
-| Validation                  | Pydantic at external boundaries only                      |
-| Telegram client             | `httpx` against the Bot API                               |
-| Email                       | Standard-library SMTP client                              |
-| Testing                     | pytest                                                    |
-| Application packaging       | `pyproject.toml` plus a self-contained executable builder |
-| Linux distribution          | Debian package and signed APT repository                  |
-| Cross-platform distribution | Project-owned Homebrew tap                                |
+## 12. Protocol
 
-Avoiding an ORM in version 1 keeps transactions, migrations, and the outbox behavior visible. SQLAlchemy can be introduced later if the data model becomes complex enough to justify it.
+Both sockets use the existing versioned, newline-delimited JSON framing: 64 KiB frame limit checked before parsing, a version check on every frame, and Pydantic validation.
 
-## 12. Proposed source layout
+CLI → supervisor: `submit`, `list`, `status`, `logs`, `stop`, `kill`, `retry`, `metrics`.
+
+Supervisor → broker: `lease.request`, `lease.cancel`, `lease.heartbeat`, `lease.reclaim`, `lease.release`.
+
+Broker → supervisor (pushed on the persistent connection): `lease.granted`, `lease.denied`, `job.stop` (with a reason: `admin_kill`, `preempted`, `policy_violation`).
+
+CLI → broker: `gpus`, `queue`, `limits`, and `admin.*` (status, reload, policy-check, drain, undrain, kill, preempt, audit).
+
+## 13. Technology choices
+
+| Concern            | Choice                                                         |
+| ------------------ | -------------------------------------------------------------- |
+| Language           | Python 3.11+ for the CLI, supervisor, and broker               |
+| CLI                | Typer                                                          |
+| Local protocol     | Versioned JSON messages over Unix-domain sockets               |
+| Database           | SQLite through the standard `sqlite3` module                   |
+| GPU monitoring     | NVML through `nvidia-ml-py`, behind an adapter with a fake for tests |
+| Host monitoring    | `psutil`                                                       |
+| Resource limits    | Transient systemd user scopes (cgroup v2)                      |
+| Configuration      | TOML through `tomllib`; Pydantic validation                    |
+| Telegram client    | `httpx` against the Bot API                                    |
+| Testing            | pytest                                                         |
+| Packaging          | `pyproject.toml`; `pipx` install plus systemd unit files       |
+
+Every component is control-plane work: allocating leases, starting and stopping processes, and sampling at intervals. No component touches a job's data path. Python's speed is therefore not a constraint. CLI startup was measured at about 100 ms warm. The language-agnostic socket protocol leaves room to rewrite the CLI or the broker separately later, if distribution or memory ever justifies it.
+
+Avoiding an ORM keeps transactions, migrations, and the outbox visible.
+
+## 14. Source layout
 
 ```
-gpu-run/
-├── README.md
-├── LICENSE
-├── pyproject.toml
-├── src/gpu_run/
-│   ├── __init__.py
-│   ├── cli.py
-│   ├── config.py
-│   ├── protocol.py
-│   ├── supervisor.py
-│   ├── processes.py
-│   ├── lifecycle.py
-│   ├── recovery.py
-│   ├── monitoring/
-│   │   ├── gpu.py
-│   │   └── system.py
-│   ├── events/
-│   │   ├── models.py
-│   │   └── rules.py
-│   ├── notifications/
-│   │   ├── base.py
-│   │   ├── outbox.py
-│   │   ├── telegram.py
-│   │   └── email.py
-│   └── storage/
-│       ├── database.py
-│       ├── migrations.py
-│       └── repositories.py
-├── tests/
-│   ├── integration/
-│   ├── packaging/
-│   └── unit/
-├── packaging/
-│   ├── apt/
-│   ├── homebrew/Formula/gpu-run.rb
-│   ├── systemd/gpu-run.service
-│   └── launchd/com.example.gpu-run.plist
-├── release/
-│   ├── checksums/
-│   └── sbom/
-└── docs/
-    ├── operations.md
-    ├── configuration.md
-    └── event-payloads.md
+src/gpu_run/
+├── cli.py                 # user and admin commands
+├── config.py
+├── protocol.py
+├── lifecycle.py
+├── processes.py           # spawn, systemd scope, signal escalation
+├── wrapper.py
+├── supervisor.py
+├── recovery.py
+├── broker/
+│   ├── server.py          # socket server, connection registry, push messages
+│   ├── identity.py        # peer credentials, group resolution
+│   ├── policy.py          # policy models, resolution, reload
+│   ├── scheduler.py       # queue, first-fit, starvation guard, reservations
+│   ├── leases.py          # lease state machine, heartbeats, expiry
+│   ├── policing.py        # unleased use, GPU memory limits
+│   └── storage.py         # broker schema and repositories
+├── monitoring/
+│   ├── gpu.py             # NVML adapter + fake
+│   └── system.py
+├── events/
+│   ├── models.py
+│   └── rules.py
+├── notifications/
+│   ├── base.py
+│   ├── outbox.py
+│   └── telegram.py
+└── storage/
+    ├── database.py
+    ├── migrations.py
+    └── repositories.py
+packaging/
+├── systemd/gpu-broker.service
+├── systemd/gpu-run.service       # user unit
+└── policy.example.toml
 ```
 
-Prefer grouping by a small number of actual boundaries over creating one file for every anticipated abstraction.
+## 15. Delivery plan
 
-## 13. Delivery plan
+### Milestone 1: per-user durable execution
 
-### Milestone 1: durable execution
+Supervisor, socket, `submit`/`list`/`status`/`logs`/`stop`/`kill`/`retry`, wrapper, recovery, log rotation, the `QUEUED` state, and schema migration 2. GPU jobs can run against a stub broker that grants immediately.
 
-- Supervisor and Unix-domain socket.
-- Submit, list, status, logs, stop, and kill commands.
-- Process groups and signal escalation.
-- SQLite jobs and transition history.
-- Per-job wrapper and restart reconciliation.
-- Log rotation.
+Exit criteria: jobs survive disconnection; `stop` kills the whole tree; a restart neither duplicates nor forgets jobs; every job reaches exactly one terminal state.
 
-Exit criteria:
+### Milestone 2: broker and leases
 
-- A submitted job survives CLI and SSH disconnection.
-- Stopping a job terminates its child processes.
-- Restarting the supervisor neither duplicates nor silently forgets a running job.
-- Every job reaches exactly one terminal state.
+Broker daemon, peer-credential identity, GPU inventory, lease state machine, queue with first-fit and the starvation guard, heartbeats, expiry and orphan handling, broker recovery, supervisor integration, and `gpu-run gpus` / `gpu-run queue`.
 
-### Milestone 2: events and Telegram
+Exit criteria: no GPU ever has two active leases; a crashed supervisor's GPUs are never double-booked; queued jobs start automatically when GPUs free up.
 
-- Immutable event records and deduplication.
-- Transactional notification outbox.
-- Telegram provider, timeout, retry, and dead-letter behavior.
-- Redaction tests.
+### Milestone 3: policy, access control, and admin
 
-Exit criteria:
+Policy file models and resolution, group-based limits, reservations, reload safety, `gpu-run limits`, all `admin` commands, and the audit trail.
 
-- A terminal transition produces one event and at most one successful Telegram delivery.
-- Temporary network failure is retried without changing job state.
+Exit criteria: a non-member cannot connect; a non-admin cannot run admin commands; an invalid policy never replaces a valid one; every admin action is audited with its actor.
 
-### Milestone 3: resource monitoring
+### Milestone 4: resource limits and policing
 
-- NVML and host samplers.
-- Explicit attribution labels.
-- Retention cleanup.
-- Metrics CLI.
+Wall-clock enforcement, systemd scopes with CPU/RAM/task limits and fallback, NVML policing of unleased use and GPU memory, and `metrics`.
 
-Exit criteria:
+Exit criteria: a job over its RAM limit is killed by the kernel; a job past its wall-clock limit ends `FAILED` with `timeout`; unleased GPU use is reported within two monitoring intervals.
 
-- Missing NVML degrades gracefully and does not prevent CPU-only jobs.
-- Sampling failure does not terminate a job.
-- Stored samples remain within the configured retention bound.
+### Milestone 5: notifications
 
-### Milestone 4: diagnostics and email
+Event records and deduplication, transactional outbox, Telegram for users (start-after-queue, terminal states) and for the admin (unleased use, orphaned leases, policy rejections).
 
-- SMTP provider.
-- Suspected OOM and stall rules with cooldowns.
-- `doctor` checks for configuration, permissions, NVML, database health, socket access, and provider connectivity.
+Exit criteria: a terminal transition produces one event and at most one successful delivery; a temporary network failure is retried without changing job or lease state.
 
-Exit criteria:
+### Milestone 6: lab deployment
 
-- Heuristic alerts are labeled as suspected conditions.
-- Provider credentials are redacted from all diagnostic paths.
+`admin setup`, unit files, `service install/start`, `doctor` for both users and admins (cgroup delegation, socket permissions, group membership, NVML, policy validity, provider connectivity), and operator documentation.
 
-### Milestone 5: APT and Homebrew distribution
+Exit criteria: a fresh Ubuntu GPU server goes from nothing to a working lab install by following the docs; upgrades keep all state; uninstall keeps user data.
 
-- Reproducible self-contained release artifacts.
-- Signed APT repository and key-rotation documentation.
-- Project-owned Homebrew tap and service stanza.
-- Per-user systemd and launchd service installation.
-- Checksums, software bill of materials, release notes, and migration notes.
-- Automated fresh-install, upgrade, downgrade-guard, and uninstall tests.
+### Milestone 7 (optional): strict enforcement
 
-Exit criteria:
+`enforcement = "strict"` in the policy. The broker runs as root and restricts each job's cgroup device access to its leased GPUs, and it can kill violating processes directly. Design to be finalized after milestone 6, based on real usage.
 
-- A new supported host can install with the documented APT or Homebrew commands.
-- Both channels report the same version and install artifacts from the same source commit.
-- An upgrade preserves configuration, database contents, and logs.
-- An uninstall leaves user data intact and explains how to remove it explicitly.
-- Package and repository verification fails closed when artifacts are modified.
+### Deferred
 
-## 14. Testing strategy
+Email notifications, suspected-OOM and stall heuristics, fractional GPU sharing, priority preemption and fair-share, APT/Homebrew packaging, webhooks, multi-host operation, and a web dashboard.
 
-### Unit tests
+## 16. Testing strategy
 
-- state-transition validation;
-- event deduplication;
-- stall and OOM rules;
-- retry scheduling;
-- configuration and secret redaction; and
-- command parsing without shell interpolation.
+- **Unit:** lifecycle and lease state machines; policy resolution (user > group > defaults, permissive merge, unions, group caps); scheduler decisions (first-fit, starvation guard, reservation lead time, drained GPUs); event deduplication; retry scheduling; redaction; command parsing without shell interpolation.
+- **Integration:** real sockets with two simulated users (peer credentials injected through a test seam); a supervisor crash mid-lease leading to orphan detection; a broker restart with live leases; heartbeat expiry; policy reload, both valid and invalid; scope limits on Linux CI; PID reuse; log rotation; mocked NVML (including an unleased process); Telegram timeout and retry.
+- **Property tests:** under random sequences of request/grant/release/expire/crash operations, a GPU never has two active leases and the queue never loses a request.
+- **Fault injection:** a daemon killed between a state change and notification; database locked or disk full; NVML unavailable; abrupt loss of the monitored process.
 
-### Integration tests
+The fake NVML adapter and the injectable identity seam let the full suite run on macOS. Tests that need systemd scopes are marked and run on Linux CI.
 
-- successful, failing, signalled, and cancelled processes;
-- descendant-process termination;
-- supervisor restart during a running job;
-- PID reuse protection;
-- SQLite migration and concurrent CLI reads;
-- log rotation;
-- mocked NVML failures; and
-- Telegram and SMTP timeout/retry behavior.
+## 17. Operational and security requirements
 
-### Packaging tests
+- Listen only on Unix-domain sockets; never open a TCP listener.
+- Derive identity only from kernel peer credentials, and authorize admin commands on the server side.
+- The broker never executes user-supplied code or paths.
+- Enforce restrictive file and socket permissions (section 10).
+- Execute argument vectors directly unless the user selects `--shell`.
+- Redact secrets before persistence or logging.
+- Apply request-size, log-line-size, and per-user queue-length limits, so no single user can exhaust the broker.
+- Bound log, metric, and audit growth.
+- Store timestamps in UTC and render them in the user's local time zone.
+- Back up SQLite with its online backup mechanism, never by copying a live database file.
 
-- fresh APT and Homebrew installation;
-- version parity between both channels;
-- user-service install, start, stop, and restart;
-- upgrade with database migration and state preservation;
-- downgrade rejection for incompatible schemas;
-- non-interactive package scripts;
-- uninstall without user-data deletion; and
-- checksum, repository-signature, and formula validation.
+## 18. Definition of done for version 1
 
-### Fault-injection tests
+On a lab server set up by an admin following the docs:
 
-- host or supervisor termination between a state change and notification delivery;
-- database locked or disk full;
-- malformed provider responses;
-- unavailable DNS/network; and
-- abrupt loss of the monitored process.
-
-## 15. Operational and security requirements
-
-- Bind only to a user-owned Unix-domain socket; do not open a TCP listener.
-- Enforce restrictive file and socket permissions.
-- Execute argument vectors directly unless the user explicitly selects `-shell`.
-- Redact values identified as secrets before persistence or logging.
-- Apply request-size and log-line-size limits.
-- Rotate logs and bound metrics retention to prevent unbounded disk growth.
-- Store timestamps in UTC and render them in the user’s local timezone.
-- Pin supported dependency ranges and publish database migration notes.
-- Back up the SQLite database with SQLite’s online backup mechanism, not by copying a live database file.
-- Sign APT metadata and publish immutable Homebrew checksums.
-- Protect release credentials with least privilege and short lifetimes.
-- Never curl-pipe an installer into a shell in official documentation.
-
-## 16. Deferred evolution
-
-After the single-host supervisor is stable, possible extensions include:
-
-- experiment labels and job tags;
-- framework-provided scalar metrics;
-- checkpoint events emitted through a documented hook;
-- Discord, Slack, or generic webhooks;
-- read-only reports; and
-- optional integration with an existing scheduler.
-
-Multi-host scheduling, a web dashboard, and automatic placement should be separate projects or major versions. They change the trust model, control plane, and reliability requirements enough that they should not shape the first release prematurely.
-
-## 17. Definition of done for version 1
-
-Version 1 is complete when one user can install the package from the supported APT repository or Homebrew tap and can:
-
-1. submit a non-interactive job;
-2. disconnect from SSH without affecting it;
-3. inspect its state and logs later;
-4. stop the entire process tree predictably;
-5. recover truthful state after a supervisor restart;
-6. view bounded host and NVIDIA GPU metrics;
-7. receive deduplicated terminal-state notifications despite temporary network failure;
-8. diagnose common installation and configuration problems without exposing secrets;
-9. upgrade without losing configuration, database state, or logs; and
-10. uninstall the program without silently deleting user data.
+1. Users in `gpu-users` can submit GPU jobs; users outside it cannot.
+2. Jobs queue when GPUs are busy and start automatically, and the user is notified.
+3. No GPU is ever leased to two jobs at once, including across supervisor and broker crashes.
+4. The admin can limit GPUs, wall-clock time, CPU, and RAM per user and per group, and reserve GPUs for a group.
+5. An invalid policy edit never disrupts the running system.
+6. `gpu-run gpus` shows every GPU's holder, utilization, and any unleased use.
+7. Jobs survive SSH disconnection; their state and logs can be inspected later; `stop` kills the whole process tree.
+8. Every admin action and policy change appears in the audit trail with its actor.
+9. Notifications are deduplicated and survive temporary network failure.
+10. Upgrades preserve the policy, configuration, databases, and logs; uninstall leaves user data intact.

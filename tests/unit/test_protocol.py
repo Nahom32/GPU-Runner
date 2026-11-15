@@ -177,6 +177,7 @@ def test_envelope_schema_enforced(body):
 
 def test_registry_covers_the_cli_command_surface():
     assert set(PAYLOAD_MODELS) == {
+        "ping",
         "submit",
         "list",
         "status",
@@ -223,3 +224,129 @@ def test_malformed_frame_does_not_leak_raw_parser_errors():
         with pytest.raises(ProtocolError) as exc_info:
             decode(frame)
         assert not isinstance(exc_info.value, (_json.JSONDecodeError, _ValidationError))
+
+
+# ---- multi-user fields, responses, and separate registries ----
+
+from gpu_run.protocol import (  # noqa: E402
+    SUPERVISOR_REQUESTS,
+    SUPERVISOR_RESPONSES,
+    JobView,
+)
+
+JOB_VIEW = {
+    "id": "01J9Q7A6Q6K4M7YFM2P0CXH1TP",
+    "name": "wiki-train",
+    "state": "QUEUED",
+    "argv": ["python", "train.py"],
+    "submitted_at": "2026-11-15T10:00:00+00:00",
+    "stdout_path": "/s/jobs/01J9/stdout.log",
+    "stderr_path": "/s/jobs/01J9/stderr.log",
+}
+
+
+def test_submit_carries_gpu_request_walltime_and_environment():
+    message = decode(
+        encode(
+            "submit",
+            {
+                "name": "wiki-train",
+                "argv": ["python", "train.py"],
+                "gpus": 2,
+                "gpu_ids": [0, 1],
+                "walltime_seconds": 172800,
+                "env": {"PATH": "/usr/bin"},
+            },
+        )
+    )
+    assert message.payload.gpus == 2
+    assert message.payload.gpu_ids == [0, 1]
+    assert message.payload.walltime_seconds == 172800
+    assert message.payload.env == {"PATH": "/usr/bin"}
+
+
+def test_submit_defaults_to_one_gpu_and_no_walltime():
+    payload = decode(encode("submit", {"name": "j", "argv": ["true"]})).payload
+    assert payload.gpus == 1
+    assert payload.gpu_ids is None
+    assert payload.walltime_seconds is None
+    assert payload.env == {}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"gpus": -1},
+        {"gpus": 1, "gpu_ids": [0, 1]},  # count disagrees with the ids
+        {"gpus": 2, "gpu_ids": [0, 0]},  # duplicate ids
+        {"gpus": 1, "gpu_ids": [-1]},
+        {"walltime_seconds": 0},
+        {"walltime_seconds": -5},
+        {"env": {"PATH": 1}},
+    ],
+)
+def test_invalid_gpu_requests_rejected(extra):
+    with pytest.raises(InvalidPayload):
+        decode(_frame("submit", {"name": "j", "argv": ["true"], **extra}))
+
+
+def test_stop_grace_period_cannot_be_negative():
+    with pytest.raises(InvalidPayload):
+        decode(_frame("stop", {"job_id": "01J9", "grace_period": -1}))
+
+
+def test_logs_stream_and_tail_options():
+    payload = decode(encode("logs", {"job_id": "01J9", "stream": "stderr", "tail_lines": 20})).payload
+    assert payload.stream == "stderr"
+    assert payload.tail_lines == 20
+    assert decode(encode("logs", {"job_id": "01J9"})).payload.stream == "both"
+    with pytest.raises(InvalidPayload):
+        decode(_frame("logs", {"job_id": "01J9", "stream": "stdin"}))
+
+
+def test_retry_carries_the_callers_environment():
+    payload = decode(encode("retry", {"job_id": "01J9", "env": {"PATH": "/bin"}})).payload
+    assert payload.env == {"PATH": "/bin"}
+
+
+@pytest.mark.parametrize(
+    "msg_type,payload",
+    [
+        ("pong", {"pid": 123}),
+        ("error", {"code": "not_found", "message": "no job 01J9"}),
+        ("job", {"job": JOB_VIEW}),
+        ("jobs", {"jobs": [JOB_VIEW, {**JOB_VIEW, "id": "01J9B", "state": "RUNNING"}]}),
+        ("log_chunk", {"stream": "stdout", "data": "epoch 1\n"}),
+        ("log_end", {"state": "SUCCEEDED"}),
+    ],
+)
+def test_responses_round_trip(msg_type, payload):
+    message = decode(encode(msg_type, payload, registry=SUPERVISOR_RESPONSES), registry=SUPERVISOR_RESPONSES)
+    assert message.type == msg_type
+
+
+def test_job_view_defaults():
+    view = JobView(**JOB_VIEW)
+    assert view.gpus_requested == 0
+    assert view.gpu_uuids is None
+    assert view.queue_position is None
+    assert view.limits == {}
+
+
+def test_requests_and_responses_cannot_be_confused():
+    with pytest.raises(UnknownMessageType):
+        decode(encode("submit", {"name": "j", "argv": ["true"]}), registry=SUPERVISOR_RESPONSES)
+    with pytest.raises(UnknownMessageType):
+        decode(encode("pong", {"pid": 1}, registry=SUPERVISOR_RESPONSES))
+    with pytest.raises(UnknownMessageType):
+        encode("pong", {"pid": 1})
+
+
+def test_unknown_type_error_names_the_channel():
+    with pytest.raises(UnknownMessageType) as exc_info:
+        decode(_frame("pong", {"pid": 1}))
+    assert SUPERVISOR_REQUESTS.name in str(exc_info.value)
+
+
+def test_payload_models_alias_is_the_request_registry():
+    assert PAYLOAD_MODELS is SUPERVISOR_REQUESTS.models

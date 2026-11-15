@@ -197,3 +197,65 @@ def test_stop_kills_descendant_processes(tmp_path):
     while time.monotonic() < deadline and psutil.pid_exists(grandchild_pid):
         time.sleep(0.05)
     assert not psutil.pid_exists(grandchild_pid)
+
+# ---- environment overlay (multi-user design) ----
+
+from gpu_run.processes import filter_environment, job_environment  # noqa: E402
+
+
+def test_filter_environment_keeps_only_allowlisted_names():
+    env = {"PATH": "/bin", "HOME": "/h", "AWS_SECRET_ACCESS_KEY": "x", "HF_HOME": "/hf"}
+    assert filter_environment(env, ["PATH", "HF_HOME", "MISSING"]) == {
+        "PATH": "/bin",
+        "HF_HOME": "/hf",
+    }
+
+
+def test_job_environment_sets_leased_gpu_uuids():
+    env = job_environment(
+        {"PATH": "/bin"},
+        job_id="01JOB",
+        gpu_uuids=["GPU-aaa", "GPU-bbb"],
+        lease_id="L1",
+    )
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-aaa,GPU-bbb"
+    assert env["GPU_RUN_JOB_ID"] == "01JOB"
+    assert env["GPU_RUN_LEASE_ID"] == "L1"
+    assert env["PATH"] == "/bin"
+
+
+def test_job_environment_overwrites_inherited_cuda_visible_devices():
+    env = job_environment(
+        {"CUDA_VISIBLE_DEVICES": "0,1,2,3"}, job_id="01JOB", gpu_uuids=["GPU-aaa"]
+    )
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-aaa"
+
+
+def test_job_environment_hides_gpus_from_cpu_only_jobs():
+    for gpu_uuids in (None, []):
+        env = job_environment(
+            {"CUDA_VISIBLE_DEVICES": "0", "GPU_RUN_LEASE_ID": "stale"},
+            job_id="01JOB",
+            gpu_uuids=gpu_uuids,
+        )
+        assert env["CUDA_VISIBLE_DEVICES"] == ""
+        assert "GPU_RUN_LEASE_ID" not in env
+
+
+def test_job_environment_does_not_mutate_its_input():
+    base = {"PATH": "/bin"}
+    job_environment(base, job_id="01JOB", gpu_uuids=["GPU-a"])
+    assert base == {"PATH": "/bin"}
+
+
+def test_spawned_job_sees_the_overlay(tmp_path):
+    env = job_environment(
+        {"PATH": os.environ["PATH"]}, job_id="01JOB", gpu_uuids=["GPU-aaa"]
+    )
+    rp = _spawn(
+        tmp_path,
+        "import os; print(os.environ['CUDA_VISIBLE_DEVICES'], os.environ['GPU_RUN_JOB_ID'])",
+        env=env,
+    )
+    _wait_done(rp)
+    assert (tmp_path / "stdout.log").read_text().strip() == "GPU-aaa 01JOB"
